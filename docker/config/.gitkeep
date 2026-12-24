@@ -1,0 +1,4 @@
+# Optional: put stealeam.conf here (copy
+# config/stealeam.conf.example and edit).  It is mounted read-only
+# at /config in the container.  Without it, .env values and defaults
+# are used.  Do not put WEB_PASSWORD in that file; it belongs in .env.

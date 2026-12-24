@@ -1,0 +1,71 @@
+# stealeam configuration.  Installed to
+# /etc/stealeam/stealeam.conf (mode 640, root:stealeam).
+# This file is parsed as plain KEY=VALUE data; it is never executed as
+# shell code.  Values may be quoted; quoting is optional.
+
+# Where recordings are stored (mount a dedicated disk here if you can).
+BASE_DIR=/srv/recordings
+# yt-dlp format selector, capped at 720p.  Prefers H.264+AAC
+# (browser-playable after remux), then any separated video+audio, then a
+# combined format also capped at 720p (sites with only combined formats
+# would otherwise record uncapped source quality).
+FORMAT=bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[height<=720]+bestaudio/best[height<=720]/best
+# Provider assumed when a bare channel name (no URL, no provider: prefix)
+# is entered in the WebUI.  Empty means bare names are rejected.
+# Example: DEFAULT_PROVIDER=chaturbate
+DEFAULT_PROVIDER=
+# Retention: delete recordings older than this many days, and delete
+# oldest-first while disk use exceeds MAX_DISK_PCT.  Favorites are exempt.
+RETENTION_DAYS=30
+MAX_DISK_PCT=85
+# Tool locations (usually unchanged).
+YTDLP=/opt/stealeam/bin/yt-dlp
+FFMPEG=/usr/bin/ffmpeg
+FFPROBE=/usr/bin/ffprobe
+# Optional cookies file (Netscape format, mode 600), placed by the
+# operator only if a site requires authentication.  Never share it.
+COOKIES=/etc/stealeam/cookies.txt
+# Auto-reconnect when yt-dlp exits while the stream may still be live
+# (for example a CDN session expiring mid-stream).  Backoff doubles up
+# to 60s; reconnected parts become _p2, _p3, ... files.  0 disables.
+RECONNECT_MAX=30
+RECONNECT_DELAY=5
+
+# --- WebUI / watchlist ---------------------------------------------------
+# Bind address and port.  Default is loopback only.  Changing WEB_HOST to
+# a LAN/tailnet address exposes a plain-HTTP basic-auth UI: restrict the
+# source with a firewall, and never expose it directly to the internet
+# (use an HTTPS reverse proxy if you must reach it remotely).
+WEB_HOST=127.0.0.1
+WEB_PORT=8787
+# Basic auth.  If WEB_PASSWORD is empty the WebUI refuses everything
+# (fail-closed); install.sh generates one when unset.
+WEB_USER=admin
+WEB_PASSWORD=
+# Watchlist polling interval in seconds (clamped to 60-300).  Only
+# providers with a verified status source are polled.
+POLL_INTERVAL_SEC=180
+# Fast polling after a stream ends: for POLL_FAST_WINDOW_SEC (default
+# 1800 = 30 min) that channel is checked every POLL_FAST_INTERVAL_SEC
+# (default 30, clamped to >=15 and <= normal interval), so a stream that
+# ends and immediately restarts is not missed.  WINDOW=0 disables.
+POLL_FAST_INTERVAL_SEC=30
+POLL_FAST_WINDOW_SEC=1800
+MAX_CONCURRENT=3
+STATE_DIR=/var/lib/stealeam
+WATCH_DISABLED_FILE=/var/lib/stealeam/watch-disabled.txt
+RECORDINGS_LIMIT=60
+THUMB_DIR=/var/lib/stealeam/thumbnails
+# Auto-add recorded channels to the watchlist (initial value only; the
+# WebUI toggle persists in STATE_DIR/auto-watch.json).  Default OFF.
+AUTO_WATCH_RECORDED=0
+FAVORITES_FILE=/var/lib/stealeam/favorites.txt
+PROGRESS_FILE=/var/lib/stealeam/playback-progress.json
+STOPPED_RECORDINGS_FILE=/var/lib/stealeam/stopped-recordings.json
+# On first start only, infer "stopped recordings" from files finished
+# within this many seconds.  0 disables.
+STOPPED_BOOTSTRAP_WINDOW_SEC=1200
+# Catch-up playback of a recording in progress: start this many bytes
+# before the live edge by default; cap simultaneous live streams.
+LIVE_TAIL_BYTES=12582912
+LIVE_MAX_STREAMS=4

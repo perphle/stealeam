@@ -1,0 +1,14 @@
+[Unit]
+Description=Delete old stealeam recordings (retention / disk usage)
+
+[Service]
+Type=oneshot
+User=stealeam
+Group=stealeam
+ExecStart=/opt/stealeam/cleanup.sh
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/srv/recordings /var/lib/stealeam
+CapabilityBoundingSet=

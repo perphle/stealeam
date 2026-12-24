@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+cookies.txt
+stealeam.conf
+/recordings/
+.env

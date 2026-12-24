@@ -1,0 +1,4 @@
+# Optional: put a Netscape-format cookies.txt here only if a site
+# requires login.  It is mounted read-only in the container and treated
+# like a password; the service starts fine without it.  Never share it.
+# (cookies.txt is covered by .gitignore and .dockerignore.)

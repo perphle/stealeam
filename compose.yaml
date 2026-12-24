@@ -1,0 +1,151 @@
+# stealeam on Docker Compose.
+#
+# Quick start:
+#   cp docker/.env.example .env   # then set WEB_PASSWORD in .env
+#   docker compose up -d --build
+#   open http://127.0.0.1:8787/  (user: admin, password from .env)
+#
+# WARNING: the WebUI is plain HTTP with basic authentication.  It is
+# published on the host loopback interface only (127.0.0.1) below.
+# Inside the container it binds 0.0.0.0, which Docker port publishing
+# requires; that does not expose it beyond what the host-side mapping
+# allows.  Do NOT change the mapping to 0.0.0.0 / a LAN address and do
+# NOT expose it directly to the internet.  For LAN/tailnet access use a
+# firewall-restricted bind or, preferably, an HTTPS reverse proxy.
+#
+# Settings, in increasing precedence:
+#   1. defaults mirroring config/stealeam.conf.example
+#   2. docker/config/stealeam.conf, if you create one (read-only
+#      mount; copy the example and edit -- container-internal paths such
+#      as BASE_DIR/STATE_DIR/WEB_HOST are forced by the entrypoint)
+#   3. non-empty values in .env, passed through below
+# WEB_PASSWORD is env-only (never put it in the config file) and is
+# required: without it, compose refuses to start (fail-closed).
+#
+# Volumes are separated by purpose:
+#   recordings  recordings + logs          (named volume, writable)
+#   state       watchlist/favorites/etc.   (named volume, writable;
+#                                           read-only for cleanup)
+#   ./docker/config   optional config file (bind, read-only)
+#   ./docker/cookies  optional cookies.txt (bind, read-only; the service
+#                                           starts fine without it)
+# To keep recordings on a dedicated disk, replace the recordings volume
+# with a bind mount, e.g.  - /srv/recordings:/srv/recordings  and run
+#   sudo chown -R 10001:10001 /srv/recordings
+# first (the container runs as uid/gid 10001, never root).
+
+services:
+  recorder:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: stealeam:local
+    restart: unless-stopped
+    init: true
+    # recorderd stops recordings and remuxes on SIGTERM (up to ~240s);
+    # give it the same grace the systemd unit does (TimeoutStopSec=300).
+    stop_grace_period: 5m
+    ports:
+      # Host loopback only.  To use a different host port, change the
+      # middle number, e.g. "127.0.0.1:18787:8787".  Keep 127.0.0.1.
+      - "127.0.0.1:8787:8787"
+    environment:
+      # Required, fail-closed: compose aborts with this message when
+      # WEB_PASSWORD is unset or empty in .env / the shell.
+      WEB_PASSWORD: "${WEB_PASSWORD:?WEB_PASSWORD is required - copy docker/.env.example to .env and set a long random password}"
+      WEB_USER: "${WEB_USER:-admin}"
+      TZ: "${TZ:-Asia/Tokyo}"
+      RECORDER_CONF: /run/stealeam/stealeam.conf
+      # Optional knobs: leave unset in .env to use the config file /
+      # defaults.  Empty values are ignored by the entrypoint.
+      DEFAULT_PROVIDER: "${DEFAULT_PROVIDER:-}"
+      FORMAT: "${FORMAT:-}"
+      RETENTION_DAYS: "${RETENTION_DAYS:-}"
+      MAX_DISK_PCT: "${MAX_DISK_PCT:-}"
+      RECONNECT_MAX: "${RECONNECT_MAX:-}"
+      RECONNECT_DELAY: "${RECONNECT_DELAY:-}"
+      POLL_INTERVAL_SEC: "${POLL_INTERVAL_SEC:-}"
+      POLL_FAST_INTERVAL_SEC: "${POLL_FAST_INTERVAL_SEC:-}"
+      POLL_FAST_WINDOW_SEC: "${POLL_FAST_WINDOW_SEC:-}"
+      MAX_CONCURRENT: "${MAX_CONCURRENT:-}"
+      RECORDINGS_LIMIT: "${RECORDINGS_LIMIT:-}"
+      AUTO_WATCH_RECORDED: "${AUTO_WATCH_RECORDED:-}"
+      STOPPED_BOOTSTRAP_WINDOW_SEC: "${STOPPED_BOOTSTRAP_WINDOW_SEC:-}"
+      LIVE_TAIL_BYTES: "${LIVE_TAIL_BYTES:-}"
+      LIVE_MAX_STREAMS: "${LIVE_MAX_STREAMS:-}"
+      LIMIT_RATE: "${LIMIT_RATE:-}"
+    volumes:
+      - recordings:/srv/recordings
+      - state:/var/lib/stealeam
+      - ./docker/config:/config:ro
+      - ./docker/cookies:/run/secrets/cookies.d:ro
+    read_only: true
+    tmpfs:
+      # /tmp must allow exec: yt-dlp's standalone binary unpacks and
+      # runs itself from there.  nosuid/nodev still apply.
+      - /tmp:rw,nosuid,nodev,size=512m,mode=1777
+      # Generated config (no password in it) lives here.
+      - /run/stealeam:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=10001,gid=10001
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 512
+    healthcheck:
+      test: ["CMD", "python3", "/opt/stealeam/healthcheck.py"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Retention / disk-usage cleanup.  A separate service (instead of cron
+  # or a timer inside the recorder container) so the recorder keeps a
+  # single process with clean SIGTERM/remux semantics, and so cleanup
+  # can run with no network, no password, no cookies and read-only state
+  # (it only needs favorites.txt from state).  It runs once at startup
+  # (catching up after downtime, like the systemd timer's
+  # Persistent=true) and then every CLEANUP_INTERVAL_SEC (default daily;
+  # 0 disables it).  Favorites are never deleted.
+  cleanup:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: stealeam:local
+    restart: unless-stopped
+    init: true
+    stop_grace_period: 2m
+    command: ["cleanup-loop"]
+    network_mode: none
+    environment:
+      TZ: "${TZ:-Asia/Tokyo}"
+      RECORDER_CONF: /run/stealeam/stealeam.conf
+      CLEANUP_INTERVAL_SEC: "${CLEANUP_INTERVAL_SEC:-86400}"
+      RETENTION_DAYS: "${RETENTION_DAYS:-}"
+      MAX_DISK_PCT: "${MAX_DISK_PCT:-}"
+    volumes:
+      - recordings:/srv/recordings
+      - state:/var/lib/stealeam:ro
+      - ./docker/config:/config:ro
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+      - /run/stealeam:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=10001,gid=10001
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  recordings:
+  state:

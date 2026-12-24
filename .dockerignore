@@ -1,0 +1,19 @@
+# Keep secrets and recordings out of the build context (and image).
+.git
+.env
+**/cookies.txt
+**/stealeam.conf
+/recordings/
+*.mp4
+*.mkv
+*.ts
+*.log
+__pycache__/
+*.pyc
+# Not needed inside the image.
+tests/
+systemd/
+config/
+README.md
+SECURITY.md
+LICENSE
