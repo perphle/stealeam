@@ -88,6 +88,12 @@ DEFAULTS = {
     "CLEANUP_RECENT_MIN": "15",
     "WEB_HEADER_TIMEOUT_SEC": "30",
     "WEB_MAX_CONNECTIONS": "32",
+    # Host-header allow-list (DNS rebinding defence).  127.0.0.1 and
+    # localhost always work; add the name a reverse proxy forwards.
+    "WEB_ALLOWED_HOSTS": "",
+    "WEB_AUTH_MAX_FAILURES": "10",
+    "WEB_AUTH_LOCKOUT_SEC": "300",
+    "WEB_ALLOW_WEAK_PASSWORD": "0",
     # The container must bind 0.0.0.0 for Docker port publishing, which
     # recorderd refuses without TLS unless plain HTTP is acknowledged.
     # It is acknowledged here because compose.yaml publishes the port on
@@ -184,7 +190,9 @@ for key in BASE_DIR FORMAT DEFAULT_PROVIDER RETENTION_DAYS MAX_DISK_PCT \
            STOPPED_BOOTSTRAP_WINDOW_SEC LIVE_TAIL_BYTES LIVE_MAX_STREAMS \
            RECORD_SCRIPT LIMIT_RATE ALLOW_GENERIC_URLS CLEANUP_MAX_DELETE \
            CLEANUP_RECENT_MIN WEB_HEADER_TIMEOUT_SEC WEB_MAX_CONNECTIONS \
-           WEB_ALLOW_PLAINTEXT WEB_TLS_CERT WEB_TLS_KEY; do
+           WEB_ALLOW_PLAINTEXT WEB_TLS_CERT WEB_TLS_KEY WEB_ALLOWED_HOSTS \
+           WEB_AUTH_MAX_FAILURES WEB_AUTH_LOCKOUT_SEC \
+           WEB_ALLOW_WEAK_PASSWORD; do
   unset "$key"
 done
 [ -n "${WEB_USER:-}" ] || unset WEB_USER

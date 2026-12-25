@@ -10,6 +10,7 @@
 # 録画中のファイル（直近60秒以内に更新 / record.sh 実行中の配信者）は触らない。
 # 成功したものだけ元ファイルを消す。何度実行してもよい（冪等）。
 set -uo pipefail
+umask 027
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 if [ -f "$SCRIPT_DIR/conf.sh" ]; then . "$SCRIPT_DIR/conf.sh"; else . /opt/stealeam/conf.sh; fi
@@ -105,10 +106,11 @@ for dir in "$BASE_DIR"/*/; do
     tmp="${base}.faststart.tmp.mp4"
     rm -f "$tmp"
     echo "convert: $src -> $dst"
-    if "$FFMPEG" -nostdin -v error -y -i "$src" -c copy \
+    # -protocol_whitelist file: local input only (see record.sh)
+    if "$FFMPEG" -nostdin -v error -y -protocol_whitelist file -i "$src" -c copy \
          -movflags +faststart "$tmp" \
        && [ -s "$tmp" ] && is_faststart "$tmp" \
-       && "$FFPROBE" -v error -show_entries format=duration \
+       && "$FFPROBE" -v error -protocol_whitelist file -show_entries format=duration \
             -of csv=p=0 "$tmp" >/dev/null 2>&1; then
       # 元ファイルの所有者・時刻を引き継ぐ
       chown --reference="$src" "$tmp" 2>/dev/null || true

@@ -22,13 +22,40 @@ TasksMax=256
 TimeoutStopSec=300
 KillMode=mixed
 StateDirectory=stealeam
+StateDirectoryMode=0750
+# Files the daemon and its recorders create (recordings, logs, state)
+# are not world-readable.  Add your login user to the stealeam group to
+# read recordings over SSH/Samba.
+UMask=0027
 # Sandboxing: code is root-owned; only recordings/state are writable.
 NoNewPrivileges=true
 PrivateTmp=true
+PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/srv/recordings /var/lib/stealeam
 CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# AF_NETLINK: glibc getaddrinfo(AI_ADDRCONFIG) used by ffmpeg/yt-dlp.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+# Not set on purpose: MemoryDenyWriteExecute (yt-dlp may run a JIT-based
+# JavaScript runtime for some sites), ProtectProc=invisible (WebUI
+# detection of record.sh started over SSH reads /proc) and RemoveIPC
+# (acts on every process of the stealeam user, including SSH-started
+# recordings).
 
 [Install]
 WantedBy=multi-user.target

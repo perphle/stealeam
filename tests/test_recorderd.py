@@ -1403,7 +1403,7 @@ class TestSecurityHardening(unittest.TestCase):
         second.close()
         self.assertEqual(data, b"")
         # The first connection is still served normally (401, no auth).
-        first.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+        first.sendall(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
         reply = first.recv(1024)
         first.close()
         self.assertTrue(reply.startswith(b"HTTP/1.0 401"), reply[:40])
@@ -1436,7 +1436,7 @@ class TestSecurityHardening(unittest.TestCase):
         client_ctx.verify_mode = ssl.CERT_NONE
         raw = socket.create_connection(server.server_address, timeout=10)
         with client_ctx.wrap_socket(raw, server_hostname="localhost") as s:
-            s.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+            s.sendall(b"GET / HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
             reply = s.recv(1024)
         self.assertTrue(reply.startswith(b"HTTP/1.0 401"), reply[:40])
         # A plain-HTTP client gets no HTTP response from the TLS port.
@@ -1525,7 +1525,7 @@ class TestHttpDeadlines(unittest.TestCase):
         s = socket.create_connection(server.server_address, timeout=10)
         self.addCleanup(s.close)
         elapsed, received = self._trickle_until_closed(
-            s, b"POST /progress HTTP/1.1\r\nHost: x\r\nAuthorization: "
+            s, b"POST /progress HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: "
                + _basic_auth_header().encode()
                + b"\r\nContent-Length: 4000\r\n\r\n")
         self.assertLess(elapsed, 5, "slow POST body was not cut off")
@@ -1600,7 +1600,7 @@ class TestHttpDeadlines(unittest.TestCase):
         server = self._serve()
         s = socket.create_connection(server.server_address, timeout=10)
         self.addCleanup(s.close)
-        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        s.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         reply = b""
         while b"\r\n\r\n" not in reply:
             reply += s.recv(4096)
@@ -1841,3 +1841,629 @@ class TestRecordShEnvironment(unittest.TestCase):
             content = f.read()
         self.assertNotIn("WEB_PASSWORD", content)
         self.assertNotIn("must-not-leak", content)
+
+
+# --- 2026-12-25 audit, Low items ---------------------------------------------
+class _ServerMixin:
+    def _serve(self, **kwargs):
+        import threading
+        kwargs.setdefault("max_connections", 8)
+        server = recorderd.LimitedHTTPServer(
+            ("127.0.0.1", 0), recorderd.Handler, **kwargs)
+        thread = threading.Thread(target=server.serve_forever,
+                                  kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def _request(self, server, method, path, host=None, auth=None,
+                 body=None):
+        """auth: None=正しい資格情報、False=付けない、文字列=その値。"""
+        import http.client
+        conn = http.client.HTTPConnection(*server.server_address, timeout=15)
+        self.addCleanup(conn.close)
+        conn.putrequest(method, path, skip_host=host is not None,
+                        skip_accept_encoding=True)
+        if host is not None:
+            conn.putheader("Host", host)
+        if auth is None:
+            conn.putheader("Authorization", _basic_auth_header())
+        elif auth:
+            conn.putheader("Authorization", auth)
+        if body is not None:
+            data = body.encode()
+            conn.putheader("Content-Type", "application/x-www-form-urlencoded")
+            conn.putheader("Content-Length", str(len(data)))
+            conn.endheaders(data)
+        else:
+            conn.endheaders()
+        resp = conn.getresponse()
+        return resp, resp.read()
+
+    def _fresh_limiter(self, max_failures=10, window=300):
+        orig = recorderd.AUTH_LIMITER
+        recorderd.AUTH_LIMITER = recorderd.AuthRateLimiter(max_failures, window)
+        self.addCleanup(setattr, recorderd, "AUTH_LIMITER", orig)
+        return recorderd.AUTH_LIMITER
+
+
+def _bad_auth(password="wrong-password"):
+    import base64
+    return "Basic " + base64.b64encode(
+        ("%s:%s" % (recorderd.WEB_USER, password)).encode()).decode()
+
+
+class TestSecurityHeaders(_ServerMixin, unittest.TestCase):
+    """L3: security headers and a nonce-based CSP on every response."""
+
+    def setUp(self):
+        self._fresh_limiter()
+
+    def test_page_has_nonce_csp_matching_scripts(self):
+        import re
+        server = self._serve()
+        resp, body = self._request(server, "GET", "/")
+        self.assertEqual(resp.status, 200)
+        csp = resp.getheader("Content-Security-Policy")
+        self.assertIsNotNone(csp)
+        nonce = re.search(r"'nonce-([A-Za-z0-9_-]+)'", csp).group(1)
+        page = body.decode("utf-8")
+        self.assertEqual(page.count('<script nonce="%s">' % nonce), 2)
+        self.assertNotIn("<script>", page)
+        script_src = re.search(r"script-src ([^;]*)", csp).group(1)
+        self.assertNotIn("unsafe-inline", script_src)
+        self.assertIn("frame-ancestors 'none'", csp)
+        self.assertIn("base-uri 'none'", csp)
+        self.assertIn("form-action 'self'", csp)
+        # Inline event handlers would be blocked by this CSP.
+        self.assertNotIn("onsubmit=", page)
+        self.assertNotIn("onclick=", page)
+        self.assertEqual(resp.getheader("X-Frame-Options"), "DENY")
+        self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(resp.getheader("Referrer-Policy"), "no-referrer")
+        self.assertEqual(resp.getheader("Cache-Control"), "no-store")
+        self.assertEqual(resp.getheader("Cross-Origin-Resource-Policy"),
+                         "same-origin")
+        # One CSP header only (the default one is not added on top).
+        self.assertEqual(len(resp.msg.get_all("Content-Security-Policy")), 1)
+        self.assertNotIn("Python", resp.getheader("Server") or "")
+        # A new nonce for every response.
+        resp2, _ = self._request(server, "GET", "/")
+        self.assertNotEqual(csp, resp2.getheader("Content-Security-Policy"))
+
+    def test_error_and_api_responses_get_deny_all_csp(self):
+        server = self._serve()
+        for path, auth, status in (("/", False, 401),
+                                   ("/nope", None, 404),
+                                   ("/api/status", None, 200)):
+            resp, _ = self._request(server, "GET", path, auth=auth)
+            self.assertEqual(resp.status, status, path)
+            csp = resp.getheader("Content-Security-Policy") or ""
+            self.assertIn("default-src 'none'", csp, path)
+            self.assertIn("frame-ancestors 'none'", csp, path)
+            self.assertEqual(resp.getheader("X-Frame-Options"), "DENY", path)
+            self.assertEqual(resp.getheader("X-Content-Type-Options"),
+                             "nosniff", path)
+            self.assertEqual(resp.getheader("Cache-Control"), "no-store", path)
+
+    def test_media_responses_keep_viewer_and_cache_working(self):
+        directory = os.path.join(recorderd.BASE_DIR, "chaturbate__hdrcheck")
+        os.makedirs(directory, exist_ok=True)
+        name = "2026-12-25_0100_hdrcheck.mp4"
+        with open(os.path.join(directory, name), "wb") as f:
+            f.write(b"x" * 1000)
+        server = self._serve()
+        resp, body = self._request(
+            server, "GET", "/media/chaturbate__hdrcheck/" + name)
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(len(body), 1000)
+        self.assertIsNone(resp.getheader("Content-Security-Policy"))
+        self.assertIsNone(resp.getheader("Cache-Control"))
+        self.assertEqual(resp.getheader("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(resp.getheader("Cross-Origin-Resource-Policy"),
+                         "same-origin")
+
+
+class TestHostValidation(_ServerMixin, unittest.TestCase):
+    """L3: Host header allow-list (DNS rebinding)."""
+
+    def setUp(self):
+        self._fresh_limiter()
+
+    def test_host_allowed_rules(self):
+        allowed = recorderd.host_allowed
+        none = set()
+        for host in (None, "127.0.0.1", "127.0.0.1:8787", "[::1]:8787",
+                     "192.168.1.5:8787", "localhost", "LOCALHOST:8787",
+                     "app.localhost", "localhost."):
+            self.assertTrue(allowed(host, "", none), host)
+        for host in ("evil.example", "evil.example:8787",
+                     "localhost.evil.example", "a b", "x@y", "[::1", "",
+                     "evil.example:99999999"):
+            self.assertFalse(allowed(host, "", none), host)
+        # This machine's own names (computed once) are accepted.
+        self.assertTrue(allowed("myvm:8787", "", {"myvm"}))
+        self.assertFalse(allowed("myvm.attacker.example", "", {"myvm"}))
+        setting = "recorder.example.test, .tail1234.ts.net"
+        self.assertTrue(allowed("recorder.example.test:443", setting, none))
+        self.assertTrue(allowed("Recorder.Example.TEST.", setting, none))
+        self.assertTrue(allowed("myvm.tail1234.ts.net", setting, none))
+        self.assertFalse(allowed("tail1234.ts.net", setting, none))
+        self.assertFalse(allowed("evil.example", setting, none))
+        self.assertTrue(allowed("anything.example", "*", none))
+
+    def test_default_hostnames_include_this_machine(self):
+        import socket
+        names = recorderd.default_allowed_hostnames()
+        self.assertIn(socket.gethostname().lower().rstrip("."), names)
+        # Cached: the same object is returned (no DNS lookup per request).
+        self.assertIs(names, recorderd.default_allowed_hostnames())
+
+    def test_foreign_host_refused_before_auth(self):
+        limiter = self._fresh_limiter(max_failures=2, window=60)
+        server = self._serve()
+        for auth in (None, False, _bad_auth(), _bad_auth(), _bad_auth()):
+            resp, body = self._request(server, "GET", "/",
+                                       host="evil.example:8787", auth=auth)
+            self.assertEqual(resp.status, 421)
+            self.assertIn(b"WEB_ALLOWED_HOSTS", body)
+        # Refused before the password was looked at: nothing counted.
+        self.assertEqual(limiter._failures, {})
+        self.assertEqual(limiter._locked_until, {})
+        # (Empty body: the refused request is not read, and unread data at
+        # close would make the kernel answer with a reset.)
+        resp, _ = self._request(server, "POST", "/watch/add",
+                                host="evil.example", body="")
+        self.assertEqual(resp.status, 421)
+        resp, _ = self._request(server, "GET", "/")
+        self.assertEqual(resp.status, 200)
+
+    def test_configured_host_accepted(self):
+        orig = recorderd.WEB_ALLOWED_HOSTS
+        recorderd.WEB_ALLOWED_HOSTS = "recorder.example.test"
+        self.addCleanup(setattr, recorderd, "WEB_ALLOWED_HOSTS", orig)
+        server = self._serve()
+        resp, _ = self._request(server, "GET", "/api/status",
+                                host="recorder.example.test:8787")
+        self.assertEqual(resp.status, 200)
+        resp, _ = self._request(server, "GET", "/api/status",
+                                host="other.example.test")
+        self.assertEqual(resp.status, 421)
+
+
+class TestAuthRateLimit(_ServerMixin, unittest.TestCase):
+    """L9: basic-auth brute-force limiter and password strength."""
+
+    def test_limiter_window_lockout_and_reset(self):
+        lim = recorderd.AuthRateLimiter(3, 100)
+        key = "198.51.100.7"
+        self.assertFalse(lim.record_failure(key, now=0))
+        self.assertFalse(lim.record_failure(key, now=1))
+        self.assertEqual(lim.blocked_for(key, now=1), 0)
+        self.assertTrue(lim.record_failure(key, now=2))
+        self.assertGreater(lim.blocked_for(key, now=3), 0)
+        self.assertGreater(lim.blocked_for(key, now=101), 0)
+        self.assertEqual(lim.blocked_for(key, now=103), 0)
+        self.assertFalse(lim.record_failure(key, now=104))  # fresh count
+        # Failures outside the window do not add up.
+        lim2 = recorderd.AuthRateLimiter(3, 100)
+        for t in (0, 1, 150):
+            self.assertFalse(lim2.record_failure(key, now=t))
+        # A success clears the count.
+        lim3 = recorderd.AuthRateLimiter(3, 100)
+        lim3.record_failure(key, now=0)
+        lim3.record_failure(key, now=1)
+        lim3.record_success(key)
+        self.assertFalse(lim3.record_failure(key, now=2))
+        # Disabled.
+        lim4 = recorderd.AuthRateLimiter(0, 100)
+        for t in range(20):
+            self.assertFalse(lim4.record_failure(key, now=t))
+        self.assertEqual(lim4.blocked_for(key, now=20), 0)
+
+    def test_limiter_keys_and_bounded_memory(self):
+        key = recorderd.AuthRateLimiter.client_key
+        self.assertEqual(key("2001:db8::1"), key("2001:db8::ffff"))
+        self.assertNotEqual(key("2001:db8::1"), key("2001:db8:0:1::1"))
+        self.assertEqual(key("::ffff:198.51.100.7"), "198.51.100.7")
+        self.assertEqual(key("198.51.100.7"), "198.51.100.7")
+        lim = recorderd.AuthRateLimiter(3, 100)
+        lim.MAX_TRACKED = 10
+        for i in range(50):
+            lim.record_failure("10.0.%d.%d" % (i // 256, i % 256), now=i)
+        self.assertLessEqual(len(lim._failures) + len(lim._locked_until), 10)
+
+    def test_http_lockout_after_failures(self):
+        self._fresh_limiter(max_failures=3, window=60)
+        server = self._serve()
+        # Requests without credentials (browser's first try) never count.
+        for _ in range(5):
+            resp, _ = self._request(server, "GET", "/api/status", auth=False)
+            self.assertEqual(resp.status, 401)
+        resp, _ = self._request(server, "GET", "/api/status")
+        self.assertEqual(resp.status, 200)
+        for _ in range(3):
+            resp, _ = self._request(server, "GET", "/api/status",
+                                    auth=_bad_auth())
+            self.assertEqual(resp.status, 401)
+        # Locked out: even the right password is not checked.
+        resp, body = self._request(server, "GET", "/api/status")
+        self.assertEqual(resp.status, 429)
+        self.assertGreater(int(resp.getheader("Retry-After")), 0)
+        self.assertIn(b"retry after", body)
+        resp, _ = self._request(server, "POST", "/progress", body="")
+        self.assertEqual(resp.status, 429)
+
+    def test_password_weakness(self):
+        weak = recorderd.password_weakness
+        for password, user in (("short", "admin"), ("", "admin"),
+                               ("password1234", "admin"),
+                               ("PASSWORD1234", "admin"),
+                               ("stealeamuser", "stealeamuser"),
+                               ("admin1111111", "admin"),
+                               ("aaaabbbbaaaabbbb", "admin")):
+            self.assertIsNotNone(weak(password, user), password)
+        for password in ("test-password", "Xk3-pq9!Lm2#zR",
+                         "f2a9c1d0e7b6a5c4", "correct horse battery"):
+            self.assertIsNone(weak(password, "admin"), password)
+
+    def test_password_policy_and_main_refusal(self):
+        policy = recorderd.check_password_policy
+        self.assertIsNone(policy("", "admin", False))   # 503 fail-closed path
+        self.assertIsNone(policy("test-password", "admin", False))
+        self.assertIsNotNone(policy("short", "admin", False))
+        self.assertIsNone(policy("short", "admin", True))
+        names = ("WEB_PASSWORD", "WEB_ALLOW_WEAK_PASSWORD", "WEB_HOST",
+                 "WEB_TLS_CERT", "WEB_TLS_KEY", "WEB_ALLOW_PLAINTEXT")
+        saved = {n: getattr(recorderd, n) for n in names}
+        for n in names:
+            self.addCleanup(setattr, recorderd, n, saved[n])
+        recorderd.WEB_PASSWORD = "short"
+        recorderd.WEB_ALLOW_WEAK_PASSWORD = False
+        recorderd.WEB_HOST = "127.0.0.1"
+        recorderd.WEB_TLS_CERT = recorderd.WEB_TLS_KEY = ""
+        recorderd.WEB_ALLOW_PLAINTEXT = False
+        # Refused before binding a socket or starting threads.
+        self.assertEqual(recorderd.main(), recorderd.EXIT_CONFIG)
+
+
+class TestPostFeedback(_ServerMixin, unittest.TestCase):
+    """UI: POST results carry success/error to the page; safe redirects."""
+
+    def setUp(self):
+        self._fresh_limiter()
+        for path in (recorderd.WATCHLIST_FILE, recorderd.WATCH_DISABLED_FILE,
+                     recorderd.AUTO_WATCH_FILE):
+            if os.path.exists(path):
+                os.remove(path)
+        self.m = recorderd.Manager()
+        orig = recorderd.MANAGER
+        recorderd.MANAGER = self.m
+        self.addCleanup(setattr, recorderd, "MANAGER", orig)
+
+    def _post(self, server, path, **form):
+        import urllib.parse
+        form.setdefault("csrf", recorderd.CSRF_TOKEN)
+        return self._request(server, "POST", path,
+                             body=urllib.parse.urlencode(form))
+
+    def test_kind_in_redirect(self):
+        server = self._serve()
+        resp, _ = self._post(server, "/watch/add", streamer="",
+                             next="/?tab=watch")
+        self.assertEqual(resp.status, 303)
+        loc = resp.getheader("Location")
+        self.assertTrue(loc.startswith("/?tab=watch&msg="), loc)
+        self.assertTrue(loc.endswith("&kind=error"), loc)
+        resp, _ = self._post(server, "/watch/add",
+                             streamer="chaturbate:kindcheck", next="/?tab=watch")
+        self.assertTrue(resp.getheader("Location").endswith("&kind=ok"))
+        resp, _ = self._post(server, "/watch/add",
+                             streamer="chaturbate:kindcheck", next="/?tab=watch")
+        self.assertTrue(resp.getheader("Location").endswith("&kind=info"))
+        # Backslash tricks do not leave the origin.
+        resp, _ = self._post(server, "/watch/add", streamer="",
+                             next="/\\evil.example/")
+        self.assertTrue(resp.getheader("Location").startswith("/?msg="))
+
+    def test_bad_csrf_explains_what_to_do(self):
+        server = self._serve()
+        resp, body = self._post(server, "/watch/add", csrf="stale",
+                                streamer="chaturbate:x")
+        self.assertEqual(resp.status, 403)
+        self.assertIn("再読み込み", body.decode("utf-8"))
+        self.assertEqual(self.m.watchlist, [])
+
+    def test_safe_next_path(self):
+        safe = recorderd.safe_next_path
+        self.assertEqual(safe("/?tab=watch"), "/?tab=watch")
+        for bad in ("", "//evil.example", "/\\evil.example", "https://evil",
+                    "/a\r\nX: y", "/a\\b", "/\x00", None):
+            self.assertEqual(safe(bad), "/", repr(bad))
+
+
+class TestUiAccessibility(unittest.TestCase):
+    """UI polish per docs/ui-design.md: labels, aria, empty states, msgs."""
+
+    def setUp(self):
+        for path in (recorderd.WATCHLIST_FILE, recorderd.WATCH_DISABLED_FILE,
+                     recorderd.AUTO_WATCH_FILE, recorderd.FAVORITES_FILE,
+                     recorderd.PROGRESS_FILE,
+                     recorderd.STOPPED_RECORDINGS_FILE):
+            if os.path.exists(path):
+                os.remove(path)
+        self.m = recorderd.Manager()
+        orig = recorderd.MANAGER
+        recorderd.MANAGER = self.m
+        self.addCleanup(setattr, recorderd, "MANAGER", orig)
+        orig_probe = recorderd.probe_duration
+        recorderd.probe_duration = lambda p, s, m: 600.0
+        self.addCleanup(setattr, recorderd, "probe_duration", orig_probe)
+
+    def test_nonce_is_used_and_validated(self):
+        nonce = "abcDEF1234567890xyz_-"
+        page = recorderd.render_page("", {"tab": "active"}, nonce=nonce)
+        self.assertEqual(page.count('<script nonce="%s">' % nonce), 2)
+        # A malformed nonce is replaced, never echoed into the page.
+        page = recorderd.render_page("", {"tab": "active"},
+                                     nonce='x"><script>alert(1)</script>')
+        self.assertNotIn("alert(1)", page)
+        self.assertEqual(page.count("<script nonce="), 2)
+
+    def test_message_kinds(self):
+        page = recorderd.render_page("失敗した", {"kind": "error"})
+        self.assertIn('class="msg error" role="alert"', page)
+        self.assertIn('<span class="kind">エラー</span>失敗した', page)
+        page = recorderd.render_page("できた", {})
+        self.assertIn('class="msg ok" role="status"', page)
+        page = recorderd.render_page("既にある", {"kind": "info"})
+        self.assertIn('class="msg info" role="status"', page)
+        page = recorderd.render_page("x", {"kind": "<script>"})
+        self.assertIn('class="msg ok"', page)
+        self.assertIn(".msg.error{border-left-color:var(--danger)}", page)
+
+    def test_message_not_repeated_by_auto_reload(self):
+        # The 30 s auto-reload reloads location.href; msg/kind must be
+        # dropped from the URL first or the same alert/status message is
+        # shown (and announced) again on every reload.
+        page = recorderd.render_page("失敗した", {"kind": "error"})
+        head = page.split("</head>", 1)[0]
+        strip = head.index("history.replaceState(")
+        self.assertIn("q.delete('msg')", head)
+        self.assertIn("q.delete('kind')", head)
+        self.assertLess(strip, head.index("location.reload()"))
+
+    def test_skip_link_labels_and_tables(self):
+        pages = {key: recorderd.render_page("", {"tab": key})
+                 for key, _ in recorderd.TABS}
+        for key, page in pages.items():
+            self.assertIn('<a class="skip-link" href="#panel-%s">' % key, page)
+            self.assertIn('id="panel-%s" aria-labelledby="tab-%s" tabindex="-1"'
+                          % (key, key), page)
+            self.assertIn(".vh{", page)
+        active = pages["active"]
+        self.assertIn('id="record-url" name="url"', active)
+        self.assertIn('required aria-describedby="record-url-hint"', active)
+        self.assertIn('id="record-url-hint"', active)
+        library = pages["library"]
+        for field in ("lib-q", "lib-streamer", "lib-sort"):
+            self.assertIn('<label class="vh" for="%s">' % field, library)
+            self.assertIn('id="%s"' % field, library)
+        self.m.watch_add("chaturbate:a11yalice")
+        watch = recorderd.render_page("", {"tab": "watch"})
+        self.assertIn('<caption class="vh">待機リスト</caption>', watch)
+        self.assertIn('<th scope="col"><span class="vh">操作</span></th>', watch)
+        self.assertIn('aria-pressed="true" aria-label="chaturbate:a11yalice の待機"',
+                      watch)
+        self.assertIn('aria-label="削除（chaturbate:a11yalice を待機リストから）"',
+                      watch)
+        self.assertIn('required aria-describedby="watch-target-hint"', watch)
+
+    def test_empty_states_guide_next_step(self):
+        active = recorderd.render_page("", {"tab": "active"})
+        self.assertIn('<div class="empty"><p><strong>録画中のものはない。', active)
+        self.assertIn('href="/?tab=watch"', active)
+        watch = recorderd.render_page("", {"tab": "watch"})
+        self.assertIn('<div class="empty"><p><strong>待機リストは空。', watch)
+        library = recorderd.render_page(
+            "", {"tab": "library", "q": "no-such-recording-zzz"})
+        self.assertTrue("条件に合う録画済み動画はない" in library
+                        or "録画済みの動画はない" in library)
+        self.assertIn('class="empty"', library)
+
+    def test_library_card_controls_are_named_and_confirmed(self):
+        directory = os.path.join(recorderd.BASE_DIR, "chaturbate__a11ybob")
+        os.makedirs(directory, exist_ok=True)
+        name = "2026-01-02_1200_a11ybob.mp4"
+        relpath = "chaturbate__a11ybob/" + name
+        with open(os.path.join(directory, name), "wb") as f:
+            f.write(b"x" * 100)
+        self.m.set_progress(relpath, 120, 600)
+        page = recorderd.render_page(
+            "", {"tab": "library", "streamer": "chaturbate:a11ybob"})
+        self.assertIn('<article class="card" aria-label="chaturbate:a11ybob',
+                      page)
+        # Visible text first in the accessible name (voice control).
+        self.assertIn('aria-label="お気に入り（chaturbate:a11ybob', page)
+        self.assertIn('aria-label="ダウンロード（chaturbate:a11ybob', page)
+        self.assertIn('aria-label="削除（chaturbate:a11ybob', page)
+        self.assertIn('data-confirm="%s を削除する？元に戻せない"' % name, page)
+        self.assertIn("form[data-confirm]", page)
+        # Decorative bars are hidden; the same information is in text.
+        self.assertIn('<div class="resume-bar" aria-hidden="true">', page)
+        self.assertIn("続きから", page)
+
+    def test_history_result_text(self):
+        self.m.history = [
+            {"streamer": "chaturbate:histok", "started": time.time() - 60,
+             "ended": time.time(), "rc": 0},
+            {"streamer": "chaturbate:histng", "started": time.time() - 60,
+             "ended": time.time(), "rc": 2}]
+        page = recorderd.render_page("", {"tab": "active"})
+        self.assertIn("正常終了（rc=0）", page)
+        self.assertIn("エラー終了（rc=2・ログは", page)
+
+
+class TestFfmpegProtocolWhitelist(unittest.TestCase):
+    """L8: every ffmpeg/ffprobe run on recordings restricts input protocols."""
+
+    def _capture_run(self, returncode=1):
+        calls = []
+
+        class Result:
+            stdout = b""
+
+        def fake_run(argv, **kwargs):
+            calls.append(list(argv))
+            r = Result()
+            r.returncode = returncode
+            return r
+
+        orig = recorderd.subprocess.run
+        recorderd.subprocess.run = fake_run
+        self.addCleanup(setattr, recorderd.subprocess, "run", orig)
+        return calls
+
+    def _assert_whitelisted(self, argv, proto, target):
+        self.assertIn("-protocol_whitelist", argv, argv)
+        w = argv.index("-protocol_whitelist")
+        self.assertEqual(argv[w + 1], proto, argv)
+        self.assertIn(target, argv)
+        self.assertLess(w, argv.index(target), argv)
+
+    def test_probe_and_thumbnail(self):
+        directory = os.path.join(recorderd.BASE_DIR, "chaturbate__wlthumb")
+        os.makedirs(directory, exist_ok=True)
+        name = "2026-01-03_1200_wlthumb.mp4"
+        path = os.path.join(directory, name)
+        with open(path, "wb") as f:
+            f.write(os.urandom(64))
+        calls = self._capture_run()
+        recorderd.probe_duration(path, 64, time.time())
+        self.assertEqual(len(calls), 1)
+        self._assert_whitelisted(calls[0], "file", path)
+        del calls[:]
+        self.assertIsNone(
+            recorderd.thumbnail_path("chaturbate__wlthumb/" + name))
+        self.assertEqual(len(calls), 3)  # 0s, 2s, 5s attempts
+        for argv in calls:
+            self._assert_whitelisted(argv, "file", os.path.realpath(path))
+            self.assertLess(argv.index("-protocol_whitelist"),
+                            argv.index("-i"))
+
+    def test_legacy_convert(self):
+        directory = os.path.join(recorderd.BASE_DIR, "chaturbate__wlconv")
+        os.makedirs(directory, exist_ok=True)
+        src = os.path.join(directory, "2026-01-04_1200_wlconv.mkv")
+        with open(src, "wb") as f:
+            f.write(os.urandom(64))
+        old = time.time() - 3600
+        os.utime(src, (old, old))
+        calls = self._capture_run()
+        recorderd.Manager().convert_legacy_once()
+        mine = [a for a in calls if src in a]
+        self.assertEqual(len(mine), 1)
+        self._assert_whitelisted(mine[0], "file", src)
+        self.assertLess(mine[0].index("-protocol_whitelist"),
+                        mine[0].index("-i"))
+        self.assertTrue(os.path.exists(src))  # failed convert keeps source
+
+    def test_live_stream_uses_pipe_only(self):
+        import io
+        path = os.path.join(_TMP, "wl-live.ts")
+        with open(path, "wb") as f:
+            f.write(b"\x47" * 188)
+        captured = {}
+
+        class FakePopen:
+            def __init__(self, argv, **kwargs):
+                captured["argv"] = list(argv)
+                self.stdin = io.BytesIO()
+                self.stdout = io.BytesIO()
+
+        orig = recorderd.subprocess.Popen
+        recorderd.subprocess.Popen = FakePopen
+        try:
+            _proc, stop_event, feeder = recorderd.open_live_stream(
+                path, still_recording=lambda: False)
+        finally:
+            recorderd.subprocess.Popen = orig
+        stop_event.set()
+        feeder.join(5)
+        self._assert_whitelisted(captured["argv"], "pipe", "pipe:0")
+
+    def _real_tools(self):
+        import shutil
+        ffmpeg = shutil.which(recorderd.FFMPEG)
+        ffprobe = shutil.which(recorderd.FFPROBE)
+        if not (ffmpeg and ffprobe):
+            self.skipTest("ffmpeg/ffprobe not installed")
+        return ffmpeg, ffprobe
+
+    def test_real_ffmpeg_accepts_whitelist(self):
+        ffmpeg, _ = self._real_tools()
+        directory = os.path.join(recorderd.BASE_DIR, "chaturbate__wlreal")
+        os.makedirs(directory, exist_ok=True)
+        name = "2026-01-05_1200_wlreal.mp4"
+        path = os.path.join(directory, name)
+        out = subprocess.run(
+            [ffmpeg, "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+             "-i", "testsrc=duration=1:size=160x120:rate=10",
+             "-c:v", "mpeg4", path],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+        if out.returncode != 0 or not os.path.exists(path):
+            self.skipTest("could not generate a test video: %r"
+                          % out.stdout[-300:])
+        st = os.stat(path)
+        duration = recorderd.probe_duration(path, st.st_size, st.st_mtime)
+        self.assertIsNotNone(duration)
+        self.assertAlmostEqual(duration, 1.0, delta=0.5)
+        thumb = recorderd.thumbnail_path("chaturbate__wlreal/" + name)
+        self.assertIsNotNone(thumb)
+        self.assertGreater(os.path.getsize(thumb), 0)
+
+    def test_real_ffprobe_does_not_fetch_playlist_urls(self):
+        import socket
+        import threading
+        _, ffprobe = self._real_tools()
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(8)
+        srv.settimeout(0.2)
+        self.addCleanup(srv.close)
+        hits = []
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+
+        def accept_loop():
+            while not stop.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                hits.append(1)
+                conn.close()
+
+        threading.Thread(target=accept_loop, daemon=True).start()
+        playlist = os.path.join(_TMP, "wl-evil.m3u8")
+        with open(playlist, "w") as f:
+            f.write("#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n"
+                    "http://127.0.0.1:%d/seg.ts\n#EXT-X-ENDLIST\n"
+                    % srv.getsockname()[1])
+
+        def probe(*extra):
+            subprocess.run([ffprobe, "-v", "error"] + list(extra) + [playlist],
+                           stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60)
+            time.sleep(0.5)
+
+        probe()  # control: without the whitelist ffprobe does connect
+        if not hits:
+            self.skipTest("this ffprobe does not fetch HLS segments from a "
+                          "local playlist; nothing to compare against")
+        del hits[:]
+        probe("-protocol_whitelist", "file")
+        self.assertEqual(hits, [], "ffprobe connected despite the whitelist")

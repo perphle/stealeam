@@ -20,6 +20,9 @@ set -uo pipefail
 # ffmpeg (e.g. `docker compose exec recorder record.sh ...` inherits the
 # container environment, which carries WEB_PASSWORD).
 unset WEB_PASSWORD
+# Recordings, logs and locks are private to the service user/group even
+# when started by hand over SSH (the systemd unit sets UMask=0027 too).
+umask 027
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR=""
@@ -171,7 +174,9 @@ remux_segment() {
     echo "[$(date '+%F %T')] done: $base.mp4 ($(du -h "$base.mp4" | cut -f1))" | tee -a "$LOG_FILE"
     return 0
   fi
-  if "$FFMPEG" -nostdin -y -i "$src" -c copy -movflags +faststart "$base.mp4" >>"$LOG_FILE" 2>&1 \
+  # -protocol_whitelist file: the input is a local file; never let its
+  # content (remote, attacker-influenced) make ffmpeg open URLs.
+  if "$FFMPEG" -nostdin -y -protocol_whitelist file -i "$src" -c copy -movflags +faststart "$base.mp4" >>"$LOG_FILE" 2>&1 \
      && [ -s "$base.mp4" ]; then
     rm -f "$src"
     echo "[$(date '+%F %T')] done: $base.mp4 ($(du -h "$base.mp4" | cut -f1))" | tee -a "$LOG_FILE"

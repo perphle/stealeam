@@ -130,6 +130,38 @@ WEB_STREAM_TIMEOUT = 600
 # Concurrent connections (one thread each).  Extra connections are
 # closed immediately instead of spawning unbounded threads.
 WEB_MAX_CONNECTIONS = max(4, min(256, int(cfg("WEB_MAX_CONNECTIONS", "32"))))
+
+
+def _cfg_int(key, default, lo, hi):
+    """Integer setting clamped to [lo, hi]; unparsable values fall back to
+    the default instead of crashing at import."""
+    try:
+        value = int(str(cfg(key, str(default))).strip())
+    except ValueError:
+        log("%s is not a number; using %d" % (key, default))
+        value = default
+    return max(lo, min(hi, value))
+
+
+# Host header allow-list (DNS rebinding defence).  Requests whose Host is
+# a DNS name not on this list get 421 before authentication, so a hostile
+# web page that rebinds its own name to this server cannot talk to it
+# (not even to guess passwords).  IP-literal hosts and localhost are
+# always accepted (a rebinding attack needs a name the attacker controls).
+# Comma/space separated; ".example.com" matches subdomains; "*" disables
+# the check.  This machine's hostname/FQDN are added automatically.
+WEB_ALLOWED_HOSTS = cfg("WEB_ALLOWED_HOSTS", "")
+# Basic-auth brute-force limiter: after this many wrong passwords from one
+# client (IPv4 address / IPv6 /64) within WEB_AUTH_LOCKOUT_SEC, that client
+# gets 429 for WEB_AUTH_LOCKOUT_SEC without the password being checked.
+# 0 disables.  Requests without credentials (the browser's first try) do
+# not count.
+WEB_AUTH_MAX_FAILURES = _cfg_int("WEB_AUTH_MAX_FAILURES", 10, 0, 1000)
+WEB_AUTH_LOCKOUT_SEC = _cfg_int("WEB_AUTH_LOCKOUT_SEC", 300, 10, 86400)
+# Startup refuses a weak WEB_PASSWORD (see password_weakness) unless the
+# operator explicitly accepts it with the exact value 1.
+WEB_ALLOW_WEAK_PASSWORD = cfg("WEB_ALLOW_WEAK_PASSWORD", "0").strip() == "1"
+WEB_PASSWORD_MIN_LENGTH = 12
 # Generic (unverified, any https site) URLs are refused unless enabled.
 ALLOW_GENERIC_URLS = providers.generic_allowed(cfg("ALLOW_GENERIC_URLS", "0"))
 POLL_INTERVAL = int(cfg("POLL_INTERVAL_SEC", "180"))
@@ -142,6 +174,13 @@ MAX_CONCURRENT = int(cfg("MAX_CONCURRENT", "3"))
 DEFAULT_PROVIDER = cfg("DEFAULT_PROVIDER", "")  # bare names only when set
 FFMPEG = cfg("FFMPEG", "/usr/bin/ffmpeg")
 FFPROBE = cfg("FFPROBE", os.path.join(os.path.dirname(FFMPEG) or ".", "ffprobe"))
+# Recordings are remote, attacker-influenced content.  Every ffmpeg /
+# ffprobe run by recorderd reads a local file (or our own pipe), so the
+# input may only use that protocol: a file that probes as a playlist or
+# reference container cannot make ffmpeg fetch URLs (SSRF) or other
+# protocols.  (yt-dlp's own network-side ffmpeg runs are not covered.)
+FFMPEG_FILE_PROTOCOLS = "file"
+FFMPEG_PIPE_PROTOCOLS = "pipe"
 THUMB_DIR = cfg("THUMB_DIR", os.path.join(STATE_DIR, "thumbnails"))
 RECORDINGS_LIMIT = max(1, int(cfg("RECORDINGS_LIMIT", "60")))
 # 録画中の追っかけ再生（/live/<streamer>）で、既定で遡るバイト数。
@@ -411,7 +450,9 @@ def probe_duration(path, size, mtime):
     duration = None
     try:
         out = subprocess.run(
-            [FFPROBE, "-v", "error", "-show_entries", "format=duration",
+            [FFPROBE, "-v", "error",
+             "-protocol_whitelist", FFMPEG_FILE_PROTOCOLS,
+             "-show_entries", "format=duration",
              "-of", "default=noprint_wrappers=1:nokey=1", path],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
         duration = float(out.stdout.decode("utf-8", "replace").strip())
@@ -608,6 +649,7 @@ def thumbnail_path(relpath):
             try:
                 rc = subprocess.run(
                     [FFMPEG, "-nostdin", "-v", "error", "-y",
+                     "-protocol_whitelist", FFMPEG_FILE_PROTOCOLS,
                      "-ss", seek, "-i", source, "-frames:v", "1",
                      "-vf", "scale=320:-2", tmp],
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -758,6 +800,7 @@ def open_live_stream(path, from_start=False, still_recording=None):
     proc を terminate すること。"""
     proc = subprocess.Popen(
         [FFMPEG, "-nostdin", "-v", "error",
+         "-protocol_whitelist", FFMPEG_PIPE_PROTOCOLS,
          "-fflags", "+genpts", "-i", "pipe:0",
          "-map", "0:v:0", "-map", "0:a?", "-c", "copy",
          "-bsf:a", "aac_adtstoasc",
@@ -1710,6 +1753,7 @@ class Manager:
                 try:
                     rc = subprocess.run(
                         [FFMPEG, "-nostdin", "-v", "error", "-y",
+                         "-protocol_whitelist", FFMPEG_FILE_PROTOCOLS,
                          "-i", src, "-c", "copy",
                          "-movflags", "+faststart", tmp],
                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1966,8 +2010,16 @@ STOP_REASON_LABELS = {"manual": "手動停止",
                       "before_update": "直近の録画から推定"}
 
 
-def render_page(msg="", params=None):
+def render_page(msg="", params=None, nonce=None):
+    """WebUI の HTML。nonce は CSP の script-src に載せる値（応答ごとに
+    呼び出し側が生成して同じ値をヘッダーにも出す。省略時はここで作る）。"""
     params = params or {}
+    if not isinstance(nonce, str) \
+            or not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", nonce):
+        nonce = secrets.token_urlsafe(18)
+    msg_kind = str(params.get("kind", "ok"))
+    if msg_kind not in ("ok", "error", "info"):
+        msg_kind = "ok"
     query = str(params.get("q", ""))[:100]
     streamer_filter = str(params.get("streamer", ""))
     if streamer_filter and not STREAMER_RE.match(streamer_filter):
@@ -2036,6 +2088,20 @@ h3{font-size:.95em;margin:20px 0 6px;color:var(--text)}
 .live{color:var(--ok);font-weight:700}.offline{color:var(--faint)}
 .msg{background:var(--panel-2);border:1px solid var(--line);border-left:3px solid var(--ok);
   padding:8px 12px;border-radius:var(--radius);margin:14px 0 0}
+.msg.error{border-left-color:var(--danger)}
+.msg.info{border-left-color:var(--muted)}
+.msg .kind{font-weight:700;margin-right:6px}
+.msg.error .kind{color:var(--danger)}
+/* 画面には出さないがスクリーンリーダーには読ませる */
+.vh{position:absolute!important;width:1px!important;height:1px!important;
+  min-height:0!important;padding:0!important;margin:-1px;
+  overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
+.skip-link{position:absolute;left:8px;top:-60px;background:var(--accent);
+  color:var(--accent-text);padding:8px 12px;border-radius:var(--radius);z-index:10}
+.skip-link:focus{top:8px}
+.empty{background:var(--panel);border:1px dashed var(--line);border-radius:var(--radius);
+  padding:12px 14px;margin:8px 0;color:var(--muted)}
+.empty strong{color:var(--text)}
 /* タブ: ピルではなく下線。現在地は太字＋下線＋aria-selected */
 .tabs{display:flex;flex-wrap:wrap;gap:2px;border-bottom:1px solid var(--line);margin:0 0 6px}
 .tabs a{padding:10px 14px;color:var(--muted);text-decoration:none;white-space:nowrap;
@@ -2111,6 +2177,9 @@ code{overflow-wrap:anywhere}
   .toolbar label input{width:22px;height:22px;flex:none}
   .inline-form .field{flex-basis:100%}
   .inline-form button{flex:1 1 auto}
+  .card .actions a,.toolbar a{display:inline-flex;align-items:center;min-height:44px}
+  .card .actions form,.card .actions a{flex:1 1 auto}
+  .card .actions button{width:100%}
   table.responsive,table.responsive tbody{display:block;width:100%}
   table.responsive thead{display:none}
   table.responsive tr{display:block;background:var(--panel);border:1px solid var(--line);
@@ -2129,7 +2198,17 @@ code{overflow-wrap:anywhere}
   .settings dt{margin-top:10px}
 }
 </style>
-<script>
+<script nonce="@@NONCE@@">
+// 操作結果のメッセージ（msg/kind）はこの表示の1回だけにする。URL に残すと
+// 自動更新・再読み込みのたびに同じ通知（role=alert/status）が繰り返される
+(function(){
+  if(!window.history||!history.replaceState||!window.URLSearchParams)return;
+  var q=new URLSearchParams(location.search);
+  if(!q.has('msg')&&!q.has('kind'))return;
+  q.delete('msg');q.delete('kind');
+  var s=q.toString();
+  history.replaceState(null,'',location.pathname+(s?'?'+s:'')+location.hash);
+})();
 // 30秒ごとに自動更新。ただし再生中・入力中は邪魔しない
 setTimeout(function(){
   var playing=false;
@@ -2142,16 +2221,23 @@ setTimeout(function(){
   if(!playing&&!typing)location.reload();
   else setTimeout(arguments.callee,30000);
 },30000);
-</script></head><body>""")
+</script></head><body>""".replace("@@NONCE@@", esc(nonce)))
+    parts.append('<a class="skip-link" href="#panel-%s">本文へ移動</a>' % tab)
     parts.append(
         '<header class="topbar"><h1 class="wordmark">stealeam'
         '<span class="dot">.</span></h1>'
-        '<span class="rec-lamp%s">● REC</span>'
-        '<span class="status">録画中 %d / %d・待機 %d件</span></header>'
-        % (" on" if snap["active"] else "", len(snap["active"]),
+        '<span class="rec-lamp%s" aria-hidden="true">● REC</span>'
+        '<span class="status">'
+        '<span class="vh">%s。</span>録画中 %d / %d・待機 %d件</span></header>'
+        % (" on" if snap["active"] else "",
+           "録画中のものがある" if snap["active"] else "録画中のものはない",
+           len(snap["active"]),
            snap["max_concurrent"], len(snap["watchlist"])))
     if msg:
-        parts.append('<p class="msg">%s</p>' % esc(msg))
+        kind_label = {"ok": "完了", "error": "エラー", "info": "お知らせ"}[msg_kind]
+        parts.append('<p class="msg %s" role="%s"><span class="kind">%s</span>%s</p>'
+                     % (msg_kind, "alert" if msg_kind == "error" else "status",
+                        kind_label, esc(msg)))
     # タブ（リンク遷移。選択中は太字＋下線＋aria-selected で示し色だけに頼らない。
     # 件数はスナップショットで分かる分だけ付け、停止記録は他タブからも気づけるようにする）
     stopped_count = len(snap.get("stopped_recordings") or [])
@@ -2171,13 +2257,13 @@ setTimeout(function(){
             % (key, key, "true" if selected else "false", key,
                0 if selected else -1, esc(tab_labels[key])))
     parts.append('</nav><section role="tabpanel" id="panel-%s"'
-                 ' aria-labelledby="tab-%s">' % (tab, tab))
+                 ' aria-labelledby="tab-%s" tabindex="-1">' % (tab, tab))
     if tab == "active":
         parts.append("""<h2>URLを指定して録画</h2>
     <form class="inline-form" method="post" action="/start">
     <input type="hidden" name="csrf" value="%s">
     <input type="hidden" name="next" value="/?tab=active">
-    <span class="field"><label for="record-url">配信URL、または provider:channel</label><input type="text" id="record-url" name="url" autocomplete="off" placeholder="https://…"></span>
+    <span class="field"><label for="record-url">配信URL、または provider:channel</label><input type="text" id="record-url" name="url" autocomplete="off" autocapitalize="off" spellcheck="false" required aria-describedby="record-url-hint" placeholder="https://…"><span class="muted" id="record-url-hint">例: https://chaturbate.com/name/ ・ chaturbate:name</span></span>
     <button type="submit">録画開始</button></form>""" % CSRF_TOKEN)
 
         stopped = snap.get("stopped_recordings") or []
@@ -2188,8 +2274,10 @@ setTimeout(function(){
                 'ボタンを押すと、現在liveな配信者だけまとめて再開する'
                 '（offline/restrictedはスキップして記録から消す。'
                 '同時録画上限や状態確認エラーで再開できなかった分は記録に残る）。</p>'
-                '<table class="responsive"><thead><tr><th>配信者</th><th>停止</th>'
-                '<th>理由</th><th></th></tr></thead><tbody>')
+                '<table class="responsive"><caption class="vh">停止した録画</caption>'
+                '<thead><tr><th scope="col">配信者</th><th scope="col">停止</th>'
+                '<th scope="col">理由</th><th scope="col"><span class="vh">操作</span></th>'
+                '</tr></thead><tbody>')
             for entry in stopped:
                 parts.append(
                     '<tr><td data-label="配信者"><a href="%s" target="_blank"'
@@ -2199,13 +2287,14 @@ setTimeout(function(){
                     '<input type="hidden" name="csrf" value="%s">'
                     '<input type="hidden" name="next" value="/?tab=active">'
                     '<input type="hidden" name="streamer" value="%s">'
-                    '<button class="small" type="submit">記録から外す</button>'
+                    '<button class="small" type="submit" aria-label="記録から外す（%s）">'
+                    '記録から外す</button>'
                     '</form></td></tr>'
                     % (esc(url_for(entry["streamer"], fallback=entry.get("url")) or "#"), esc(entry["streamer"]),
                        fmt_time(entry.get("stopped_at")),
                        esc(STOP_REASON_LABELS.get(entry.get("reason"),
                                                   entry.get("reason") or "-")),
-                       CSRF_TOKEN, esc(entry["streamer"])))
+                       CSRF_TOKEN, esc(entry["streamer"]), esc(entry["streamer"])))
             parts.append(
                 '</tbody></table><div class="toolbar">'
                 '<form method="post" action="/resume-stopped">'
@@ -2213,7 +2302,7 @@ setTimeout(function(){
                 '<input type="hidden" name="next" value="/?tab=active">'
                 '<button type="submit">停止した録画を再開（%d件）</button></form>'
                 '<form method="post" action="/resume-stopped/clear"'
-                ' onsubmit="return confirm(\'再開せずに停止記録を消す？\')">'
+                ' data-confirm="再開せずに停止記録を消す？">'
                 '<input type="hidden" name="csrf" value="%s">'
                 '<input type="hidden" name="next" value="/?tab=active">'
                 '<button class="small" type="submit">記録を消す</button></form>'
@@ -2221,9 +2310,12 @@ setTimeout(function(){
 
         parts.append("<h2>録画中（%d / %d）</h2>" % (len(snap["active"]), snap["max_concurrent"]))
         if snap["active"]:
-            parts.append('<table class="responsive"><thead><tr><th>配信者</th>'
-                         "<th>開始</th><th>経過</th>"
-                         "<th>サイズ</th><th>種別</th><th>PID</th><th></th>"
+            parts.append('<table class="responsive"><caption class="vh">録画中の一覧</caption>'
+                         '<thead><tr><th scope="col">配信者</th>'
+                         '<th scope="col">開始</th><th scope="col">経過</th>'
+                         '<th scope="col">サイズ</th><th scope="col">種別</th>'
+                         '<th scope="col">PID</th>'
+                         '<th scope="col"><span class="vh">操作</span></th>'
                          "</tr></thead><tbody>")
             for a in snap["active"]:
                 page_url = a.get("page_url") or url_for(a["streamer"]) or "#"
@@ -2241,10 +2333,12 @@ setTimeout(function(){
                     '<input type="hidden" name="next" value="/?tab=active">'
                     '<input type="hidden" name="streamer" value="%s">'
                     '<input type="hidden" name="pid" value="%d">'
-                    '<button class="stop small" type="submit">停止</button></form></td></tr>'
+                    '<button class="stop small" type="submit" aria-label="停止（%s の録画）">'
+                    '停止</button></form></td></tr>'
                     '<tr class="live-row"><td data-label="" colspan="7">'
                     '<details><summary>録画中を再生（直近から追っかけ再生）</summary>'
-                    '<video controls preload="none" data-live="%s" src="%s"></video>'
+                    '<video controls preload="none" data-live="%s" src="%s"'
+                    ' aria-label="%s の録画中映像"></video>'
                     '<p class="muted">書き込み中の録画をそのまま再生する（直近約30秒前から。'
                     '配信が終わるかセグメントが切り替わると再生も終わるので、'
                     'その場合は再生し直してほしい）。'
@@ -2258,11 +2352,16 @@ setTimeout(function(){
                        fmt_elapsed(a["elapsed_sec"]), fmt_size(a.get("size_bytes")),
                        SOURCE_LABELS.get(a["source"], a["source"]), a["pid"],
                        CSRF_TOKEN, esc(a["streamer"]), a["pid"],
-                       esc(a["streamer"]), esc(live_url),
+                       esc(a["streamer"]),
+                       esc(a["streamer"]), esc(live_url), esc(a["streamer"]),
                        esc(a["streamer"]), esc(page_url)))
             parts.append("</tbody></table>")
         else:
-            parts.append('<p class="muted">録画中のものはない</p>')
+            parts.append(
+                '<div class="empty"><p><strong>録画中のものはない。</strong></p>'
+                '<p>上のフォームに配信URLを入れると今すぐ録画を始める。'
+                '<a href="/?tab=watch">待機リスト</a>に配信者を入れておくと、'
+                '配信開始を検知して自動で録画する。</p></div>')
 
     elif tab == "library":
         all_recordings = list_recordings(
@@ -2277,7 +2376,7 @@ setTimeout(function(){
         if disk:
             parts.append(
                 '<p class="muted">ディスク: 使用 %s / %s（%.1f%%）・空き %s</p>'
-                '<div class="diskbar"><div style="width:%.1f%%"></div></div>'
+                '<div class="diskbar" aria-hidden="true"><div style="width:%.1f%%"></div></div>'
                 % (fmt_size(disk["used_bytes"]), fmt_size(disk["total_bytes"]),
                    disk["used_pct"], fmt_size(disk["free_bytes"]),
                    min(100.0, disk["used_pct"])))
@@ -2290,10 +2389,13 @@ setTimeout(function(){
         parts.append(
             '<form class="toolbar" method="get" action="/">'
             '<input type="hidden" name="tab" value="library">'
-            '<input type="text" name="q" value="%s" placeholder="検索（配信者名・日付）"'
-            ' aria-label="検索（配信者名・日付）">'
-            '<select name="streamer"><option value="">全配信者</option>%s</select>'
-            '<select name="sort">%s</select>'
+            '<label class="vh" for="lib-q">検索（配信者名・日付）</label>'
+            '<input type="text" id="lib-q" name="q" value="%s" placeholder="検索（配信者名・日付）"'
+            ' autocomplete="off" autocapitalize="off" spellcheck="false">'
+            '<label class="vh" for="lib-streamer">配信者で絞り込む</label>'
+            '<select id="lib-streamer" name="streamer"><option value="">全配信者</option>%s</select>'
+            '<label class="vh" for="lib-sort">並び順</label>'
+            '<select id="lib-sort" name="sort">%s</select>'
             '<label><input type="checkbox" name="fav" value="1"%s> お気に入りのみ</label>'
             '<label><input type="checkbox" name="group" value="1"%s> 配信者ごとに表示</label>'
             '<button type="submit">絞り込む</button>'
@@ -2324,8 +2426,11 @@ setTimeout(function(){
                 r["duration_sec"] = probe_duration(
                     r["path"], r["size_bytes"], r["mtime"])
         if len(filtered) != len(all_recordings) or len(recordings) < len(filtered):
-            parts.append('<p class="muted">該当%d件中%d件を表示</p>'
-                         % (len(filtered), len(recordings)))
+            parts.append('<p class="muted" role="status">該当%d件中%d件を表示%s</p>'
+                         % (len(filtered), len(recordings),
+                            "（表示上限 RECORDINGS_LIMIT=%d。絞り込むと残りも探せる）"
+                            % RECORDINGS_LIMIT
+                            if len(recordings) < len(filtered) else ""))
 
         def card_html(r):
             quoted = urllib.parse.quote(r["relpath"])
@@ -2339,13 +2444,15 @@ setTimeout(function(){
                 total = r.get("duration_sec") or progress.get("duration")
                 pct = min(100.0, 100.0 * resume_sec / total) if total else 0
                 resume_html = (
-                    '<div class="resume-bar"><div style="width:%.1f%%"></div></div>'
+                    '<div class="resume-bar" aria-hidden="true"><div style="width:%.1f%%"></div></div>'
                     '<span class="muted">続きから %s</span>' % (pct, fmt_elapsed(resume_sec)))
             fav = bool(r.get("favorite"))
+            # 同じボタン文言がカードの数だけ並ぶので、読み上げ用に対象を足す
+            target = "%s %s" % (r["streamer"], fmt_time(r["started"]))
             return (
-                '<div class="card">'
+                '<article class="card" aria-label="%s">'
                 '<video controls preload="metadata" poster="/thumb/%s" src="/media/%s"'
-                ' data-relpath="%s" data-resume="%.1f"></video>'
+                ' data-relpath="%s" data-resume="%.1f" aria-label="%s の録画"></video>'
                 '<div class="meta"><strong>%s</strong>%s<br>%s<br>'
                 '長さ %s ・ %s%s%s</div>'
                 '<div class="actions">'
@@ -2353,24 +2460,31 @@ setTimeout(function(){
                 '<input type="hidden" name="csrf" value="%s">'
                 '<input type="hidden" name="relpath" value="%s">'
                 '<input type="hidden" name="next" value="%s">'
-                '<button class="fav small%s" type="submit">%s</button></form>'
-                '<a href="/download/%s">ダウンロード</a>'
+                '<button class="fav small%s" type="submit"'
+                ' aria-label="%s（%s）">%s</button></form>'
+                '<a href="/download/%s" aria-label="ダウンロード（%s）">ダウンロード</a>'
                 '<form method="post" action="/delete"'
-                ' onsubmit="return confirm(\'%s を削除する？元に戻せない\')">'
+                ' data-confirm="%s を削除する？元に戻せない">'
                 '<input type="hidden" name="csrf" value="%s">'
                 '<input type="hidden" name="relpath" value="%s">'
                 '<input type="hidden" name="next" value="%s">'
-                '<button class="delete small" type="submit">削除</button></form>'
-                '</div></div>'
-                % (quoted, quoted, esc(r["relpath"]), float(resume_sec),
+                '<button class="delete small" type="submit" aria-label="削除（%s）">'
+                '削除</button></form>'
+                '</div></article>'
+                % (esc(target),
+                   quoted, quoted, esc(r["relpath"]), float(resume_sec),
+                   esc(target),
                    esc(r["streamer"]), "（お気に入り）" if fav else "",
                    fmt_time(r["started"]), fmt_duration(r.get("duration_sec")),
                    fmt_size(r["size_bytes"]), note, resume_html,
                    CSRF_TOKEN, esc(r["relpath"]), esc(next_path),
                    " on" if fav else "",
+                   "お気に入り解除" if fav else "お気に入り", esc(target),
                    "お気に入り解除" if fav else "お気に入り",
-                   quoted, esc(r["filename"]),
-                   CSRF_TOKEN, esc(r["relpath"]), esc(next_path)))
+                   quoted, esc(target),
+                   esc(r["filename"]),
+                   CSRF_TOKEN, esc(r["relpath"]), esc(next_path),
+                   esc(target)))
 
         if recordings:
             if group_by_streamer:
@@ -2389,9 +2503,15 @@ setTimeout(function(){
                 parts.extend(card_html(r) for r in recordings)
                 parts.append("</div>")
         elif all_recordings:
-            parts.append('<p class="muted">条件に合う録画済み動画はない</p>')
+            parts.append(
+                '<div class="empty"><p><strong>条件に合う録画済み動画はない。</strong></p>'
+                '<p>検索語や「お気に入りのみ」を外すと見つかるかもしれない。'
+                '<a href="/?tab=library">条件をリセット</a></p></div>')
         else:
-            parts.append('<p class="muted">録画済みの動画はない</p>')
+            parts.append(
+                '<div class="empty"><p><strong>録画済みの動画はない。</strong></p>'
+                '<p>録画が終わると、ここに新しい順で並ぶ（録画中のものは'
+                '<a href="/?tab=active">録画中タブ</a>で追っかけ再生できる）。</p></div>')
 
     elif tab == "watch":
         parts.append(
@@ -2434,8 +2554,9 @@ setTimeout(function(){
                 '</button></form>' % CSRF_TOKEN)
         if snap["auto_watch_excluded"]:
             parts.append('<p class="muted">自動追加の除外中（待機リストから削除済み）:</p>'
-                         '<table class="responsive"><thead><tr><th>配信者</th>'
-                         '<th></th></tr></thead><tbody>')
+                         '<table class="responsive"><caption class="vh">自動追加の除外一覧</caption>'
+                         '<thead><tr><th scope="col">配信者</th>'
+                         '<th scope="col"><span class="vh">操作</span></th></tr></thead><tbody>')
             for name in snap["auto_watch_excluded"]:
                 parts.append(
                     '<tr><td data-label="配信者">%s</td>'
@@ -2443,21 +2564,25 @@ setTimeout(function(){
                     '<input type="hidden" name="csrf" value="%s">'
                     '<input type="hidden" name="next" value="/?tab=watch">'
                     '<input type="hidden" name="streamer" value="%s">'
-                    '<button class="small" type="submit">除外を解除</button>'
+                    '<button class="small" type="submit" aria-label="除外を解除（%s）">'
+                    '除外を解除</button>'
                     '</form></td></tr>'
-                    % (esc(name), CSRF_TOKEN, esc(name)))
+                    % (esc(name), CSRF_TOKEN, esc(name), esc(name)))
             parts.append("</tbody></table>"
                          '<p class="muted">除外を解除しただけでは待機リストには入らない。'
                          '次に手動録画するか、既存の録画済み追加を実行したときに入る。</p>')
         parts.append("""<form class="inline-form" method="post" action="/watch/add">
     <input type="hidden" name="csrf" value="%s">
     <input type="hidden" name="next" value="/?tab=watch">
-    <span class="field"><label for="watch-target">provider:channel、または配信URL</label><input type="text" id="watch-target" name="streamer" autocomplete="off" placeholder="provider:channel"></span>
+    <span class="field"><label for="watch-target">provider:channel、または配信URL</label><input type="text" id="watch-target" name="streamer" autocomplete="off" autocapitalize="off" spellcheck="false" required aria-describedby="watch-target-hint" placeholder="provider:channel"><span class="muted" id="watch-target-hint">例: chaturbate:name ・ 配信ページのURL</span></span>
     <button type="submit">待機に追加</button></form>""" % CSRF_TOKEN)
         if snap["watchlist"]:
-            parts.append('<table class="responsive"><thead><tr><th>配信者</th>'
-                         "<th>待機</th><th>状態</th>"
-                         "<th>最終確認</th><th></th></tr></thead><tbody>")
+            parts.append('<table class="responsive"><caption class="vh">待機リスト</caption>'
+                         '<thead><tr><th scope="col">配信者</th>'
+                         '<th scope="col">待機</th><th scope="col">状態</th>'
+                         '<th scope="col">最終確認</th>'
+                         '<th scope="col"><span class="vh">操作</span></th>'
+                         "</tr></thead><tbody>")
             for w in snap["watchlist"]:
                 status = w["status"] or ("エラー: " + w["error"] if w["error"] else "未確認")
                 cls = "live" if w["status"] == "live" else "offline"
@@ -2480,17 +2605,20 @@ setTimeout(function(){
                     '<input type="hidden" name="csrf" value="%s">'
                     '<input type="hidden" name="next" value="/?tab=watch">'
                     '<input type="hidden" name="streamer" value="%s">'
+                    # 状態は aria-pressed で伝え、名前は状態に依存させない
+                    # （「OFFにする」と押下状態が食い違って読まれるのを防ぐ）
                     '<button class="toggle%s" type="submit" aria-pressed="%s"'
-                    ' aria-label="%s の待機を%sにする" title="待機のON/OFF">'
+                    ' aria-label="%s の待機" title="待機のON/OFF（押すと%sにする）">'
                     '<span class="knob"></span></button>'
-                    '<span class="toggle-label %s">%s</span></form></td>'
+                    '<span class="toggle-label %s" aria-hidden="true">%s</span></form></td>'
                     '<td data-label="状態" class="%s">%s%s</td>'
                     '<td data-label="最終確認">%s</td>'
                     '<td data-label=""><form method="post" action="/watch/remove">'
                     '<input type="hidden" name="csrf" value="%s">'
                     '<input type="hidden" name="next" value="/?tab=watch">'
                     '<input type="hidden" name="streamer" value="%s">'
-                    '<button class="small" type="submit">削除</button></form></td></tr>'
+                    '<button class="small" type="submit" aria-label="削除（%s を待機リストから）">'
+                    '削除</button></form></td></tr>'
                     % (esc(w["streamer"]),
                        CSRF_TOKEN, esc(w["streamer"]),
                        " on" if enabled else "",
@@ -2499,24 +2627,34 @@ setTimeout(function(){
                        "live" if enabled else "offline",
                        "ON" if enabled else "OFF",
                        cls, esc(status), esc(note),
-                       fmt_time(w["checked_at"]), CSRF_TOKEN, esc(w["streamer"])))
+                       fmt_time(w["checked_at"]), CSRF_TOKEN, esc(w["streamer"]),
+                       esc(w["streamer"])))
             parts.append("</tbody></table>")
         else:
-            parts.append('<p class="muted">待機リストは空</p>')
+            parts.append(
+                '<div class="empty"><p><strong>待機リストは空。</strong></p>'
+                '<p>上のフォームに provider:channel か配信URLを入れて追加すると、'
+                '%d秒ごとに配信状態を確認し、配信が始まったら自動で録画する'
+                '（状態を確認できるプロバイダのみ）。</p></div>' % snap["poll_interval_sec"])
 
     # 最近終わった録画は「録画中」タブ側（再生できるファイルの一覧ではなく、
     # 終了結果 rc を含む運用状態のため。録画中・停止記録と並べて見られる）
     if tab == "active" and snap["history"]:
         parts.append('<h2>最近終わった録画</h2><table class="responsive">'
-                     "<thead><tr><th>配信者</th><th>開始</th><th>終了</th>"
-                     "<th>結果</th></tr></thead><tbody>")
+                     '<caption class="vh">最近終わった録画</caption>'
+                     '<thead><tr><th scope="col">配信者</th><th scope="col">開始</th>'
+                     '<th scope="col">終了</th><th scope="col">結果</th>'
+                     "</tr></thead><tbody>")
         for h in snap["history"]:
             parts.append('<tr><td data-label="配信者">%s</td>'
                          '<td data-label="開始">%s</td>'
                          '<td data-label="終了">%s</td>'
-                         '<td data-label="結果">rc=%d</td></tr>'
+                         '<td data-label="結果">%s</td></tr>'
                          % (esc(h["streamer"]), fmt_time(h["started"]),
-                            fmt_time(h["ended"]), h["rc"]))
+                            fmt_time(h["ended"]),
+                            "正常終了（rc=0）" if h["rc"] == 0
+                            else "エラー終了（rc=%d・ログは %s/logs）"
+                            % (h["rc"], esc(BASE_DIR))))
         parts.append("</tbody></table>")
     if tab == "settings":
         # 読み取り専用の設定表示。表示するのは下の許可リストだけ。
@@ -2545,6 +2683,14 @@ setTimeout(function(){
             ("WebUI待ち受け", "%s://%s:%d" % (
                 "https" if (WEB_TLS_CERT and WEB_TLS_KEY) else "http",
                 WEB_HOST, WEB_PORT)),
+            ("受け付けるホスト名（WEB_ALLOWED_HOSTS）",
+             "制限なし（*）" if parse_allowed_hosts(WEB_ALLOWED_HOSTS)[0]
+             else "IPアドレス・localhost・このマシンの名前%s"
+             % ("・" + WEB_ALLOWED_HOSTS if WEB_ALLOWED_HOSTS.strip() else "")),
+            ("ログイン失敗の締め出し",
+             "%d回失敗したら%d秒（同じ接続元）" % (WEB_AUTH_MAX_FAILURES,
+                                                  WEB_AUTH_LOCKOUT_SEC)
+             if WEB_AUTH_MAX_FAILURES > 0 else "無効（WEB_AUTH_MAX_FAILURES=0）"),
             ("既定プロバイダ（DEFAULT_PROVIDER）",
              DEFAULT_PROVIDER or "未設定（provider:channel 形式かURLが必要）"),
             ("未検証サイトの汎用URL（ALLOW_GENERIC_URLS）",
@@ -2574,7 +2720,13 @@ setTimeout(function(){
                        for k, v in rows)))
     parts.append('<p class="muted">30秒ごとに自動更新。録画ファイルは %s 配下。</p>'
                  '</section>' % esc(BASE_DIR))
-    parts.append('''<script>
+    parts.append('''<script nonce="%s">
+// 取り消せない操作の確認（CSP で inline の onsubmit は使えないため）
+document.querySelectorAll('form[data-confirm]').forEach(function(f){
+  f.addEventListener('submit',function(e){
+    if(!window.confirm(f.dataset.confirm))e.preventDefault();
+  });
+});
 // タブのキーボード操作（←→/Home/End で移動、Enter/Space で開く）
 (function(){
   var tabs=Array.prototype.slice.call(
@@ -2627,12 +2779,238 @@ document.querySelectorAll('video[data-relpath]').forEach(function(v){
   v.addEventListener('pause',send);
   v.addEventListener('ended',send);
 });
-</script></body></html>''' % CSRF_TOKEN)
+</script></body></html>''' % (esc(nonce), CSRF_TOKEN))
     return "".join(parts)
+
+
+# --- WebUI request policy: Host allow-list, auth limiter, password policy --
+_HOST_HEADER_RE = re.compile(
+    r"^(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<name>[A-Za-z0-9._-]+))"
+    r"(?::(?P<port>[0-9]{1,5}))?$")
+
+
+def parse_host_header(value):
+    """Host ヘッダーからホスト名部分（小文字・末尾ドット無し）を返す。
+    不正な形式なら None。"""
+    m = _HOST_HEADER_RE.match((value or "").strip())
+    if not m:
+        return None
+    host = m.group("v6") or m.group("name")
+    return host.lower().rstrip(".") or None
+
+
+def _is_ip_literal(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+_DEFAULT_HOSTNAMES = None
+_DEFAULT_HOSTNAMES_LOCK = threading.Lock()
+
+
+def default_allowed_hostnames():
+    """設定なしでも受け付ける DNS 名（このマシンのホスト名・FQDN と
+    WEB_HOST が名前ならその名前）。getfqdn は DNS を引くので初回だけ
+    求めてプロセス内で使い回す（リクエストごとに名前解決で詰まらない）。"""
+    global _DEFAULT_HOSTNAMES
+    with _DEFAULT_HOSTNAMES_LOCK:
+        if _DEFAULT_HOSTNAMES is None:
+            _DEFAULT_HOSTNAMES = frozenset(_compute_default_hostnames())
+        return _DEFAULT_HOSTNAMES
+
+
+def _compute_default_hostnames():
+    names = set()
+    for fn in (socket.gethostname, socket.getfqdn):
+        try:
+            name = (fn() or "").lower().rstrip(".")
+        except OSError:
+            continue
+        if name:
+            names.add(name)
+    if WEB_HOST and not _is_ip_literal(WEB_HOST.strip("[]")):
+        names.add(WEB_HOST.lower().rstrip("."))
+    return names
+
+
+def parse_allowed_hosts(setting):
+    """WEB_ALLOWED_HOSTS を (全許可か, 完全一致の集合, 接尾辞の組) にする。"""
+    exact, suffixes = set(), []
+    for item in re.split(r"[,\s]+", setting or ""):
+        item = item.strip().lower().rstrip(".")
+        if not item:
+            continue
+        if item == "*":
+            return True, set(), ()
+        if item.startswith("."):
+            suffixes.append(item)
+        else:
+            exact.add(item)
+    return False, exact, tuple(suffixes)
+
+
+def host_allowed(header_value, setting=None, extra_names=None):
+    """DNS リバインディング対策の Host 判定。
+    Host が無い（HTTP/1.0）・IP リテラル・localhost は常に許可。DNS 名は
+    WEB_ALLOWED_HOSTS かこのマシン自身の名前に一致するときだけ許可。"""
+    if header_value is None:
+        return True
+    host = parse_host_header(header_value)
+    if host is None:
+        return False
+    allow_all, exact, suffixes = parse_allowed_hosts(
+        WEB_ALLOWED_HOSTS if setting is None else setting)
+    if allow_all:
+        return True
+    if _is_ip_literal(host):
+        return True
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    if host in exact or any(
+            host.endswith(s) and len(host) > len(s) for s in suffixes):
+        return True
+    names = (default_allowed_hostnames()
+             if extra_names is None else set(extra_names))
+    return host in names
+
+
+class AuthRateLimiter:
+    """Basic 認証の総当たり対策。クライアント（IPv4 アドレス / IPv6 /64）
+    ごとに、window 秒以内の失敗が max_failures 回に達したら window 秒の
+    間そのクライアントを締め出す（その間はパスワードを照合しない）。"""
+
+    MAX_TRACKED = 4096
+
+    def __init__(self, max_failures, window):
+        self.max_failures = max_failures
+        self.window = window
+        self._lock = threading.Lock()
+        self._failures = {}      # key -> [timestamps]
+        self._locked_until = {}  # key -> epoch
+
+    @staticmethod
+    def client_key(address):
+        try:
+            addr = ipaddress.ip_address((address or "").split("%", 1)[0])
+        except ValueError:
+            return address or "?"
+        if addr.version == 6:
+            if addr.ipv4_mapped is not None:
+                return str(addr.ipv4_mapped)
+            return str(ipaddress.ip_network("%s/64" % addr, strict=False))
+        return str(addr)
+
+    def blocked_for(self, key, now=None):
+        """締め出し中なら残り秒数（切り上げ）、そうでなければ 0。"""
+        if self.max_failures <= 0:
+            return 0
+        now = time.time() if now is None else now
+        with self._lock:
+            until = self._locked_until.get(key, 0)
+            if until <= now:
+                self._locked_until.pop(key, None)
+                return 0
+            return int(until - now) + 1
+
+    def record_failure(self, key, now=None):
+        """失敗を記録する。この失敗で締め出しが始まったら True。"""
+        if self.max_failures <= 0:
+            return False
+        now = time.time() if now is None else now
+        with self._lock:
+            recent = [t for t in self._failures.get(key, ())
+                      if now - t < self.window]
+            recent.append(now)
+            if len(recent) >= self.max_failures:
+                self._failures.pop(key, None)
+                self._locked_until[key] = now + self.window
+                started = True
+            else:
+                self._failures[key] = recent
+                started = False
+            if len(self._failures) + len(self._locked_until) > self.MAX_TRACKED:
+                self._prune_locked(now)
+            return started
+
+    def record_success(self, key):
+        with self._lock:
+            self._failures.pop(key, None)
+
+    def _prune_locked(self, now):
+        for key in [k for k, ts in self._failures.items()
+                    if not ts or now - ts[-1] >= self.window]:
+            del self._failures[key]
+        for key in [k for k, u in self._locked_until.items() if u <= now]:
+            del self._locked_until[key]
+        # Still too many (a flood of distinct sources): forget the oldest
+        # failure histories; active lockouts are kept.
+        excess = len(self._failures) + len(self._locked_until) \
+            - self.MAX_TRACKED
+        if excess > 0:
+            oldest = sorted(self._failures, key=lambda k: self._failures[k][-1])
+            for key in oldest[:excess]:
+                del self._failures[key]
+
+
+AUTH_LIMITER = AuthRateLimiter(WEB_AUTH_MAX_FAILURES, WEB_AUTH_LOCKOUT_SEC)
+
+_COMMON_PASSWORDS = {
+    "password", "password1", "password123", "password1234", "passw0rd",
+    "changeme", "change-me", "changeme123", "admin", "admin123",
+    "administrator", "letmein", "welcome", "qwerty", "qwertyuiop",
+    "qwerty123456", "123456789012", "1234567890ab", "iloveyou",
+    "stealeam", "recorder", "secret", "default",
+}
+
+
+def password_weakness(password, user=""):
+    """弱いパスワードなら理由（日本語）、十分なら None。
+    長さ・よくある値・ユーザー名との一致・文字種の少なさだけを見る
+    （辞書攻撃への完全な対策ではない。長いランダム値を推奨）。"""
+    password = password or ""
+    if len(password) < WEB_PASSWORD_MIN_LENGTH:
+        return "%d文字未満" % WEB_PASSWORD_MIN_LENGTH
+    lowered = password.lower()
+    if lowered in _COMMON_PASSWORDS:
+        return "よく使われるパスワード"
+    if user and lowered == user.lower():
+        return "ユーザー名と同じ"
+    if user and len(user) >= 3 and lowered.startswith(user.lower()) \
+            and len(set(lowered[len(user):])) <= 2:
+        return "ユーザー名に数文字を足しただけ"
+    if len(set(password)) < 5:
+        return "使っている文字の種類が少なすぎる"
+    return None
+
+
+# Security headers (L3).  The page CSP allows only nonce'd inline scripts;
+# inline style attributes (progress bars) need 'unsafe-inline' for styles,
+# which cannot run code.  Everything else gets a deny-all CSP.  Media
+# responses (/media, /download, /thumb, /live) get no CSP or cache policy
+# so the browser's built-in video viewer and thumbnail caching keep
+# working; they still get nosniff / frame / referrer / CORP headers.
+PAGE_CSP = ("default-src 'none'; script-src 'nonce-%s'; "
+            "style-src 'self' 'unsafe-inline'; img-src 'self'; "
+            "media-src 'self'; connect-src 'self'; form-action 'self'; "
+            "frame-ancestors 'none'; base-uri 'none'")
+DEFAULT_CSP = ("default-src 'none'; frame-ancestors 'none'; "
+               "base-uri 'none'; form-action 'none'")
+COMMON_SECURITY_HEADERS = (
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "no-referrer"),
+    ("Cross-Origin-Resource-Policy", "same-origin"),
+    ("Cross-Origin-Opener-Policy", "same-origin"),
+)
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "recorderd/1.0"
+    # Set per response by media handlers (see COMMON_SECURITY_HEADERS).
+    media_response = False
     # Per-recv socket timeout AND total receive deadline (see
     # handle_one_request) for each request.  Replaced by the long
     # WEB_STREAM_TIMEOUT once the request has been fully received.
@@ -2642,8 +3020,58 @@ class Handler(BaseHTTPRequestHandler):
     # (or the POST body) did not arrive within the header timeout.
     deadline_expired = False
 
+    # Do not advertise the Python version in the Server header.
+    sys_version = ""
+
     def log_message(self, fmt, *args):
         log("http %s %s" % (self.address_string(), fmt % args))
+
+    # --- security headers on every response ---------------------------------
+    def send_response(self, code, message=None):
+        super().send_response(code, message)
+        self._sent_header_names = set()
+
+    def send_header(self, keyword, value):
+        names = getattr(self, "_sent_header_names", None)
+        if names is not None:
+            names.add(keyword.lower())
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        sent = getattr(self, "_sent_header_names", None)
+        if sent is not None:
+            defaults = list(COMMON_SECURITY_HEADERS)
+            if not self.media_response:
+                defaults += [("Content-Security-Policy", DEFAULT_CSP),
+                             ("Cache-Control", "no-store")]
+            for name, value in defaults:
+                if name.lower() not in sent:
+                    super().send_header(name, value)
+            self._sent_header_names = None
+        super().end_headers()
+
+    def _send_text(self, code, text, extra_headers=()):
+        body = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in extra_headers:
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def check_host(self):
+        """DNS リバインディング対策（認証より前に判定する）。"""
+        if host_allowed(self.headers.get("Host")):
+            return True
+        log("http %s rejected Host header %r (add it to WEB_ALLOWED_HOSTS "
+            "if it is a legitimate name for this server)"
+            % (self.address_string(), (self.headers.get("Host") or "")[:200]))
+        self.close_connection = True
+        self._send_text(421, "This host name is not allowed for stealeam. "
+                             "Add it to WEB_ALLOWED_HOSTS in the config.\n")
+        return False
 
     # --- receive-phase deadline -------------------------------------------
     # The socket timeout alone is per recv() call, so a client trickling one
@@ -2719,16 +3147,38 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write("WEB_PASSWORD is not set in recorder.conf\n".encode())
             return False
+        client = AuthRateLimiter.client_key(self.client_address[0])
+        wait = AUTH_LIMITER.blocked_for(client)
+        if wait:
+            # Locked out: answer without looking at the credentials, so
+            # guessing continues to fail even with the right password.
+            self.close_connection = True
+            self._send_text(
+                429, "too many failed logins; retry after %d seconds\n" % wait,
+                extra_headers=(("Retry-After", str(wait)),))
+            return False
         header = self.headers.get("Authorization", "")
-        if header.startswith("Basic "):
-            try:
-                decoded = base64.b64decode(header[6:]).decode("utf-8", "replace")
-                user, _, password = decoded.partition(":")
-                if (hmac.compare_digest(user, WEB_USER)
-                        and hmac.compare_digest(password, WEB_PASSWORD)):
-                    return True
-            except Exception:
-                pass
+        if header:
+            ok = False
+            if header.startswith("Basic "):
+                try:
+                    decoded = base64.b64decode(header[6:]).decode(
+                        "utf-8", "replace")
+                    user, _, password = decoded.partition(":")
+                    # Compare as bytes: compare_digest refuses non-ASCII str.
+                    user_ok = hmac.compare_digest(
+                        user.encode("utf-8"), WEB_USER.encode("utf-8"))
+                    pass_ok = hmac.compare_digest(
+                        password.encode("utf-8"), WEB_PASSWORD.encode("utf-8"))
+                    ok = user_ok and pass_ok
+                except Exception:
+                    ok = False
+            if ok:
+                AUTH_LIMITER.record_success(client)
+                return True
+            if AUTH_LIMITER.record_failure(client):
+                log("http auth: %d failed logins from %s; locked out for %ds"
+                    % (AUTH_LIMITER.max_failures, client, AUTH_LIMITER.window))
         self.send_response(401)
         self.send_header("WWW-Authenticate", 'Basic realm="recorder"')
         self.end_headers()
@@ -2869,17 +3319,24 @@ class Handler(BaseHTTPRequestHandler):
             log("live stream end: %s" % streamer)
 
     def do_GET(self, head_only=False):
+        self.media_response = False
+        if not self.check_host():
+            return
         if not self.check_auth():
             return
         parsed = urllib.parse.urlparse(self.path)
+        if parsed.path.startswith(("/live/", "/media/", "/download/", "/thumb/")):
+            self.media_response = True
         if parsed.path == "/":
             qs = urllib.parse.parse_qs(parsed.query)
             msg = qs.get("msg", [""])[0][:1000]
             params = {k: v[0] for k, v in qs.items()}
-            body = render_page(msg, params).encode("utf-8")
+            nonce = secrets.token_urlsafe(18)
+            body = render_page(msg, params, nonce=nonce).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Security-Policy", PAGE_CSP % nonce)
             self.end_headers()
             if not head_only:
                 self.wfile.write(body)
@@ -2940,6 +3397,9 @@ class Handler(BaseHTTPRequestHandler):
         self.do_GET(head_only=True)
 
     def do_POST(self):
+        self.media_response = False
+        if not self.check_host():
+            return  # check_host closes the connection (body unread)
         if not self.check_auth():
             self.close_connection = True  # 本文を読まずに返したので切る
             return
@@ -2965,10 +3425,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         raw = body.decode("utf-8", "replace")
         form = urllib.parse.parse_qs(raw)
-        if not hmac.compare_digest(form.get("csrf", [""])[0], CSRF_TOKEN):
-            self.send_response(403)
-            self.end_headers()
-            self.wfile.write(b"bad csrf token\n")
+        if not hmac.compare_digest(form.get("csrf", [""])[0].encode("utf-8"),
+                                   CSRF_TOKEN.encode("utf-8")):
+            # Most often a page left open across a service restart (the
+            # token is regenerated at startup).
+            self._send_text(
+                403, "bad csrf token: 操作を受け付けなかった。ページが古い"
+                     "（サービス再起動の前に開いた等）可能性がある。"
+                     "ページを再読み込みしてからやり直してほしい。\n")
             return
         path = urllib.parse.urlparse(self.path).path
         if path == "/progress":
@@ -2979,66 +3443,86 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(204 if result is not None else 400)
             self.end_headers()
             return
-        msg = "不明な操作"
+        msg = "不明な操作（ページを再読み込みしてからやり直してほしい）"
+        # ok は画面のメッセージを成功（緑）と失敗（赤・role=alert）に
+        # 分けるためだけに使う。None は情報（どちらでもない）
+        ok = False
         if path == "/resume-stopped":
-            _, msg, _ = MANAGER.resume_stopped_recordings()
+            ok, msg, _ = MANAGER.resume_stopped_recordings()
         elif path == "/resume-stopped/remove":
             streamer = form.get("streamer", [""])[0]
             if STREAMER_RE.match(streamer) \
                     and MANAGER.remove_stopped_recording(streamer):
+                ok = True
                 msg = "%s を停止記録から外した（録画は再開していない）" % streamer
             else:
                 msg = "停止記録にその配信者はいなかった"
         elif path == "/resume-stopped/clear":
             count = MANAGER.clear_stopped_recordings()
+            ok = True if count else None
             msg = ("停止記録%d件を消した（録画は再開していない）" % count
                    if count else "停止記録は空だった")
         elif path == "/start":
             text = form.get("url", [""])[0]
             streamer = streamer_from_input(text)
-            if not streamer and not ALLOW_GENERIC_URLS \
+            if not text.strip():
+                msg = ("録画するURLか provider:channel を入力してほしい"
+                       "（例: https://chaturbate.com/name/ や chaturbate:name）")
+            elif not streamer and not ALLOW_GENERIC_URLS \
                     and providers.parse_channel_input(
                         text, DEFAULT_PROVIDER, allow_generic=True):
                 msg = ("対応プロバイダ以外のURLは既定で録画しない"
                        "（未検証サイトを使うなら設定で ALLOW_GENERIC_URLS=1）")
             elif not streamer:
-                msg = "URLまたは配信者名を読み取れない"
+                msg = ("URLまたは配信者名を読み取れない。配信ページのURL"
+                       "（https://…）か provider:channel の形で入力してほしい"
+                       + ("" if DEFAULT_PROVIDER else
+                          "（名前だけの入力は DEFAULT_PROVIDER 設定時のみ）"))
             else:
                 # URLが直接貼られた場合はそのURLを、名前だけなら標準URLを使う
                 url = text.strip() if text.strip().startswith("http") else None
-                _, msg = MANAGER.start_recording(streamer, "manual", url=url)
+                ok, msg = MANAGER.start_recording(streamer, "manual", url=url)
         elif path == "/stop":
             streamer = form.get("streamer", [""])[0]
             pid_text = form.get("pid", [""])[0]
             if STREAMER_RE.match(streamer):
                 if streamer in MANAGER.active:
-                    _, msg = MANAGER.stop_recording(streamer)
+                    ok, msg = MANAGER.stop_recording(streamer)
                 elif pid_text.isdigit():
-                    _, msg = MANAGER.stop_external(streamer, int(pid_text))
+                    ok, msg = MANAGER.stop_external(streamer, int(pid_text))
                 else:
-                    _, msg = MANAGER.stop_recording(streamer)
+                    ok, msg = MANAGER.stop_recording(streamer)
         elif path == "/watch/add":
-            streamer = streamer_from_input(form.get("streamer", [""])[0])
-            if not streamer:
-                msg = "配信者名を読み取れない"
+            text = form.get("streamer", [""])[0]
+            streamer = streamer_from_input(text)
+            if not text.strip():
+                msg = ("待機に追加する provider:channel か配信URLを"
+                       "入力してほしい")
+            elif not streamer:
+                msg = ("配信者を読み取れない。provider:channel"
+                       "（例: chaturbate:name）か配信ページのURLで入力してほしい")
             elif MANAGER.watch_add(streamer):
+                ok = True
                 msg = "%s を待機リストに追加した" % streamer
             else:
+                ok = None
                 msg = "%s は既に待機リストにある" % streamer
         elif path == "/watch/toggle":
             streamer = form.get("streamer", [""])[0]
             if STREAMER_RE.match(streamer):
-                _, msg, _ = MANAGER.watch_set_enabled(streamer)
+                ok, msg, _ = MANAGER.watch_set_enabled(streamer)
             else:
                 msg = "配信者名を読み取れない"
         elif path == "/watch/remove":
             streamer = form.get("streamer", [""])[0]
             if STREAMER_RE.match(streamer) and MANAGER.watch_remove(streamer):
+                ok = True
                 msg = ("%s を待機リストから削除した（録画中ならそのまま続く。"
                        "自動追加でも戻らないよう除外に記録した）" % streamer)
             else:
-                msg = "削除対象が見つからない"
+                msg = "削除対象が見つからない（既に削除済みかもしれない）"
         elif path == "/settings/auto-watch":
+            ok = True
             enabled = form.get("enabled", [""])[0] == "1"
             include_existing = form.get("include_existing", [""])[0] == "1"
             added = MANAGER.set_auto_watch(enabled, include_existing)
@@ -3056,35 +3540,47 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/watch/import-recorded":
             added = MANAGER.import_recorded()
             if added:
+                ok = True
                 msg = "既存の録画済みから%d人を待機リストへ追加した（%s）" % (
                     len(added), "、".join(added[:10]))
                 if len(added) > 10:
                     msg += "ほか"
             else:
+                ok = None
                 msg = "追加できる録画済み配信者はいなかった（既に追加済みか除外中）"
         elif path == "/favorite":
-            _, msg, _ = MANAGER.set_favorite(form.get("relpath", [""])[0])
+            ok, msg, _ = MANAGER.set_favorite(form.get("relpath", [""])[0])
         elif path == "/delete":
             active_paths = [a.get("path") for a in MANAGER.active_all()]
-            _, msg = MANAGER.delete_recording(
+            ok, msg = MANAGER.delete_recording(
                 form.get("relpath", [""])[0], active_paths=active_paths)
         elif path == "/watch/unexclude":
             streamer = form.get("streamer", [""])[0]
             if STREAMER_RE.match(streamer) \
                     and MANAGER.clear_auto_watch_exclusion(streamer):
+                ok = True
                 msg = ("%s の自動追加の除外を解除した"
                        "（待機リストへはまだ入っていない）" % streamer)
             else:
                 msg = "除外解除の対象が見つからない"
-        next_path = form.get("next", [""])[0]
-        if not next_path.startswith("/") or next_path.startswith("//") \
-                or "\n" in next_path or "\r" in next_path:
-            next_path = "/"
+        next_path = safe_next_path(form.get("next", [""])[0])
         sep = "&" if "?" in next_path else "?"
+        kind = {True: "ok", False: "error"}.get(ok, "info")
         self.send_response(303)
         self.send_header("Location", next_path + sep + "msg="
-                         + urllib.parse.quote(msg))
+                         + urllib.parse.quote(msg) + "&kind=" + kind)
         self.end_headers()
+
+
+def safe_next_path(next_path):
+    """フォーム送信後の戻り先。同一オリジンの相対パスだけを許す
+    （"//host" や "/\\host" はブラウザが別ホストとして解釈する）。"""
+    if not isinstance(next_path, str) or not next_path.startswith("/") \
+            or next_path.startswith(("//", "/\\")) \
+            or any(c in next_path for c in "\r\n\\") \
+            or any(ord(c) < 0x20 or ord(c) == 0x7f for c in next_path):
+        return "/"
+    return next_path
 
 
 class LimitedHTTPServer(ThreadingHTTPServer):
@@ -3238,6 +3734,24 @@ def check_bind_policy(host, tls_cert, tls_key, allow_plaintext):
                    % (host or "(all interfaces)"))
 
 
+def check_password_policy(password, user, allow_weak):
+    """起動時のパスワード方針。拒否理由 or None。
+    未設定は別扱い（WebUI が 503 で全拒否する fail-closed のまま起動する）。"""
+    if not password:
+        return None
+    weakness = password_weakness(password, user)
+    if not weakness:
+        return None
+    if allow_weak:
+        log("WARNING: WEB_PASSWORD が弱い（%s）が、WEB_ALLOW_WEAK_PASSWORD=1 "
+            "により起動する。長いランダム値へ変更すること" % weakness)
+        return None
+    return ("WEB_PASSWORD が弱い（%s）。%d文字以上のランダムな値"
+            "（例: openssl rand -base64 24）に変更すること。承知の上で使うなら "
+            "WEB_ALLOW_WEAK_PASSWORD=1（起動を拒否）"
+            % (weakness, WEB_PASSWORD_MIN_LENGTH))
+
+
 def make_tls_context(cert, key):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -3251,6 +3765,11 @@ EXIT_CONFIG = 78  # EX_CONFIG; systemd unit does not restart-loop on it
 def main():
     use_tls, refusal = check_bind_policy(
         WEB_HOST, WEB_TLS_CERT, WEB_TLS_KEY, WEB_ALLOW_PLAINTEXT)
+    if refusal:
+        log("ERROR: " + refusal)
+        return EXIT_CONFIG
+    refusal = check_password_policy(WEB_PASSWORD, WEB_USER,
+                                    WEB_ALLOW_WEAK_PASSWORD)
     if refusal:
         log("ERROR: " + refusal)
         return EXIT_CONFIG
@@ -3288,12 +3807,14 @@ def main():
             "でのみ使うこと" % WEB_HOST)
     log("recorderd start: web %s://%s:%d/ poll=%ds fast=%ds/%ds "
         "max_concurrent=%d watch=%d auto_watch=%s generic_urls=%s "
-        "max_connections=%d"
+        "max_connections=%d allowed_hosts=%s auth_lockout=%d/%ds"
         % ("https" if use_tls else "http", WEB_HOST, WEB_PORT,
            POLL_INTERVAL, POLL_FAST_INTERVAL,
            POLL_FAST_WINDOW, MAX_CONCURRENT,
            len(MANAGER.watchlist), MANAGER.auto_watch_enabled,
-           "on" if ALLOW_GENERIC_URLS else "off", WEB_MAX_CONNECTIONS))
+           "on" if ALLOW_GENERIC_URLS else "off", WEB_MAX_CONNECTIONS,
+           WEB_ALLOWED_HOSTS.strip() or "(auto)", WEB_AUTH_MAX_FAILURES,
+           WEB_AUTH_LOCKOUT_SEC))
 
     def handle_signal(signum, frame):
         log("signal %d: stopping recordings and shutting down" % signum)

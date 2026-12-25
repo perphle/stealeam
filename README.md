@@ -132,14 +132,28 @@ sudo bash scripts/install.sh
 The installer:
 
 - installs ffmpeg (EPEL + RPM Fusion free; note this adds third-party
-  repositories) and a checksum-verified yt-dlp binary
-  (`YTDLP_VERSION=<tag>` pins a release)
-- creates the `stealeam` system user; code in `/opt/stealeam`
-  stays root-owned, only recordings/state are writable by the service
-- writes `/etc/stealeam/stealeam.conf` (mode 640) and
-  generates a WebUI password if unset, printed once at the end
+  repositories) and a yt-dlp binary whose version and SHA-256 are
+  pinned in the script (same values as the `Dockerfile`) and also
+  checked against the release's `SHA2-256SUMS`. To install another
+  release pass both `YTDLP_VERSION=<tag>` and `YTDLP_SHA256=<sha256>`
+  (or `YTDLP_ALLOW_UNPINNED=1` to accept the release checksums alone).
+  Update yt-dlp the same way, not with `yt-dlp -U`. Optionally pin the
+  RPM Fusion release RPM with `RPMFUSION_RELEASE_SHA256=<sha256>`;
+  otherwise it is trusted on HTTPS alone (the packages installed from
+  that repository are then GPG-checked with its key). Downloads use
+  HTTPS-only curl into a private temporary directory.
+- creates the `stealeam` **system** user (no login shell, home
+  `/var/lib/stealeam`; an existing user is kept and only warned about if
+  it has a login shell); code in `/opt/stealeam` stays root-owned, only
+  recordings/state are writable by the service
+- writes `/etc/stealeam/stealeam.conf` (mode 640, directory 750
+  `root:stealeam`) and generates a WebUI password if unset, printed
+  once at the end
 - installs and starts `stealeam.service` and the daily cleanup
-  timer, with systemd sandboxing
+  timer, with systemd sandboxing. New recordings, logs and state files
+  are created `640`/`750` (`UMask=0027`) and `/srv/recordings` is `750`;
+  to read recordings as your own login user, add it to the group:
+  `sudo usermod -aG stealeam <you>`
 
 Then open `http://127.0.0.1:8787/` (user `admin`, generated password).
 To reach it from your LAN/tailnet, set `WEB_HOST` in the config to that
@@ -157,6 +171,18 @@ that already binds a non-loopback address?** Add one of the two settings
 before restarting, or the WebUI will not come up. Then restart the
 service and open the port in your firewall **restricted to your LAN
 source range**. See the warning above.
+
+Two more startup / request checks to know about when upgrading:
+
+- a weak `WEB_PASSWORD` (under 12 characters, a common value, the user
+  name, or very few distinct characters) also makes the service refuse
+  to start (exit 78). Replace it with e.g. `openssl rand -base64 24`
+  (or set `WEB_ALLOW_WEAK_PASSWORD=1` knowingly);
+- if you open the WebUI by a DNS name other than this machine's own
+  hostname (a tailnet FQDN such as `myvm.tail1234.ts.net`, or the name
+  an HTTPS reverse proxy forwards), add it to `WEB_ALLOWED_HOSTS`;
+  otherwise requests get `421`. IP addresses and `localhost` always
+  work.
 
 Manual recording from SSH also works:
 
@@ -255,6 +281,7 @@ Notable options: `BASE_DIR`, `FORMAT`, `DEFAULT_PROVIDER` (provider
 assumed for bare channel names; empty rejects them),
 `ALLOW_GENERIC_URLS` (default `0`), `WEB_HOST`, `WEB_TLS_CERT` /
 `WEB_TLS_KEY`, `WEB_ALLOW_PLAINTEXT`, `WEB_MAX_CONNECTIONS`,
+`WEB_ALLOWED_HOSTS`, `WEB_AUTH_MAX_FAILURES` / `WEB_AUTH_LOCKOUT_SEC`,
 `MAX_CONCURRENT`, `RETENTION_DAYS`, `MAX_DISK_PCT`,
 `CLEANUP_MAX_DELETE`, `CLEANUP_RECENT_MIN`, polling intervals.
 
@@ -298,6 +325,31 @@ Treat it like a password; it is never needed for public streams.
   streams are not cut by it), simultaneous connections are capped by
   `WEB_MAX_CONNECTIONS` (default 32), and the systemd unit sets
   `TasksMax=256`.
+- DNS rebinding: requests whose `Host` is a DNS name not in
+  `WEB_ALLOWED_HOSTS` (or this machine's own hostname/FQDN) are refused
+  with 421 before authentication, so a hostile web page that points its
+  own name at the recorder cannot reach it — not even to guess the
+  password from your browser. IP-literal hosts and `localhost` are
+  always accepted.
+- Password guessing: after `WEB_AUTH_MAX_FAILURES` (default 10) wrong
+  passwords from one client (IPv4 address / IPv6 /64) within
+  `WEB_AUTH_LOCKOUT_SEC` (default 300 s), that client gets 429 for the
+  same period without the password being checked. Behind a reverse
+  proxy all clients share the proxy's address, so a lockout affects
+  everyone there. Weak passwords are refused at startup (see Install).
+- Response headers: the page has a nonce-based Content-Security-Policy
+  (no inline event handlers; only that response's scripts run),
+  `frame-ancestors 'none'` / `X-Frame-Options: DENY`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+  `Cross-Origin-Resource-Policy` / `-Opener-Policy: same-origin`, and
+  `Cache-Control: no-store` on everything except media. HSTS is not sent
+  (self-signed LAN certificates and later switching TLS off would lock
+  browsers out); add it in your HTTPS reverse proxy if you use one.
+- ffmpeg/ffprobe runs on recordings (thumbnails, durations, remux,
+  legacy conversion, catch-up playback) are restricted with
+  `-protocol_whitelist file` (or `pipe`), so a recorded file whose
+  content probes as a playlist cannot make ffmpeg fetch URLs. yt-dlp's
+  own download-time ffmpeg runs need the network and are not restricted.
 - The WebUI password is removed from the daemon's `os.environ` right
   after it is read and is never passed to `record.sh`, yt-dlp or ffmpeg;
   `record.sh`, `cleanup.sh` and the Docker entrypoint's non-recorder
@@ -320,7 +372,11 @@ Treat it like a password; it is never needed for public streams.
   directory cannot inject code.
 - URL boundary: user-supplied URLs must be https, carry no credentials,
   use port 443, not be playlists, and resolve only to public unicast
-  addresses (private/loopback/link-local/reserved are rejected). This
+  addresses (private/loopback/link-local/reserved/multicast are
+  rejected, as are IPv6 forms that embed such an IPv4 address —
+  IPv4-mapped, IPv4-compatible, NAT64, 6to4 — Teredo, local names such
+  as `*.localhost`/`*.local`/`*.internal`/`*.home.arpa`, and
+  non-canonical IPv4 literals like `2130706433` or `127.1`). This
   is the SSRF boundary between the WebUI and your LAN.
   Known limitations: DNS is resolved again by yt-dlp (rebinding TOCTOU
   is possible in principle), and redirects issued by the target site are
@@ -332,7 +388,11 @@ Treat it like a password; it is never needed for public streams.
   being recorded, and never delete favorites (see "Cleanup" for the
   disk-usage guards).
 - The systemd units run as a dedicated user with sandboxing
-  (`ProtectSystem=strict`, `NoNewPrivileges`, …).
+  (`ProtectSystem=strict`, `NoNewPrivileges`, `PrivateDevices`,
+  `ProtectKernel*`, `RestrictNamespaces`, `RestrictAddressFamilies`,
+  `SystemCallFilter=@system-service`, `UMask=0027`, …; the cleanup unit
+  additionally has no network and `MemoryDenyWriteExecute`). Check a
+  unit's exposure with `systemd-analyze security stealeam.service`.
 
 Found a vulnerability? Please report it privately to the maintainer
 instead of opening a public issue with exploit details.

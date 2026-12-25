@@ -78,6 +78,17 @@ services:
       LIVE_TAIL_BYTES: "${LIVE_TAIL_BYTES:-}"
       LIVE_MAX_STREAMS: "${LIVE_MAX_STREAMS:-}"
       LIMIT_RATE: "${LIMIT_RATE:-}"
+      # Extra Host names accepted by the WebUI (e.g. the name an HTTPS
+      # reverse proxy forwards).  127.0.0.1 / localhost always work.
+      WEB_ALLOWED_HOSTS: "${WEB_ALLOWED_HOSTS:-}"
+      # Login lockout is per client address; through Docker's port
+      # publishing all browsers may share one address, so a lockout can
+      # apply to every client at once.
+      WEB_AUTH_MAX_FAILURES: "${WEB_AUTH_MAX_FAILURES:-}"
+      WEB_AUTH_LOCKOUT_SEC: "${WEB_AUTH_LOCKOUT_SEC:-}"
+      # A weak WEB_PASSWORD (under 12 characters etc.) makes the recorder
+      # refuse to start; 1 accepts it knowingly.
+      WEB_ALLOW_WEAK_PASSWORD: "${WEB_ALLOW_WEAK_PASSWORD:-}"
     volumes:
       - recordings:/srv/recordings
       - state:/var/lib/stealeam

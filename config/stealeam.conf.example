@@ -72,10 +72,29 @@ WEB_ALLOW_PLAINTEXT=0
 # timeout.
 WEB_HEADER_TIMEOUT_SEC=30
 WEB_MAX_CONNECTIONS=32
+# Host names the WebUI answers to (DNS rebinding defence).  A request
+# whose Host header is a DNS name not listed here gets 421, before
+# authentication.  IP addresses, localhost and this machine's own
+# hostname/FQDN always work.  Add the names you actually type in the
+# browser or that a reverse proxy forwards, comma separated; a leading
+# dot matches subdomains (.example.com).  "*" disables the check.
+# Example: WEB_ALLOWED_HOSTS=recorder.example.com,myvm.tail1234.ts.net
+WEB_ALLOWED_HOSTS=
 # Basic auth.  If WEB_PASSWORD is empty the WebUI refuses everything
-# (fail-closed); install.sh generates one when unset.
+# (fail-closed); install.sh generates one when unset.  A weak password
+# (shorter than 12 characters, a common value, the user name, or very few
+# distinct characters) makes recorderd refuse to start unless
+# WEB_ALLOW_WEAK_PASSWORD=1.  Use e.g. `openssl rand -base64 24`.
 WEB_USER=admin
 WEB_PASSWORD=
+WEB_ALLOW_WEAK_PASSWORD=0
+# Brute-force limiter: after WEB_AUTH_MAX_FAILURES wrong passwords from
+# one client (IPv4 address or IPv6 /64) within WEB_AUTH_LOCKOUT_SEC
+# seconds, that client gets 429 for WEB_AUTH_LOCKOUT_SEC seconds.  Behind
+# a reverse proxy every client shares the proxy's address, so a lockout
+# then applies to everyone.  0 disables.
+WEB_AUTH_MAX_FAILURES=10
+WEB_AUTH_LOCKOUT_SEC=300
 # Watchlist polling interval in seconds (clamped to 60-300).  Only
 # providers with a verified status source are polled.
 POLL_INTERVAL_SEC=180
