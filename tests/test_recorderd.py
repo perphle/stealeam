@@ -52,7 +52,15 @@ class TestStreamerParsing(unittest.TestCase):
         self.assertEqual(
             recorderd.streamer_from_input("https://www.chaturbate.com/bob/?x=1"),
             "chaturbate:bob")
-        self.assertTrue(recorderd.streamer_from_input("https://example.com/alice/").startswith("generic:"))
+        # Generic (unsupported-site) URLs are refused unless enabled.
+        self.assertIsNone(recorderd.streamer_from_input("https://example.com/alice/"))
+        orig = recorderd.ALLOW_GENERIC_URLS
+        recorderd.ALLOW_GENERIC_URLS = True
+        try:
+            self.assertTrue(recorderd.streamer_from_input(
+                "https://example.com/alice/").startswith("generic:"))
+        finally:
+            recorderd.ALLOW_GENERIC_URLS = orig
         self.assertIsNone(recorderd.streamer_from_input("alice"))  # bare name needs DEFAULT_PROVIDER
         self.assertIsNone(recorderd.streamer_from_input("../etc/passwd"))
         self.assertIsNone(recorderd.streamer_from_input(""))
@@ -377,7 +385,10 @@ class TestWatchToggleAndFastPoll(unittest.TestCase):
 
 
 class TestProcessScan(unittest.TestCase):
-    def _fake_proc(self, root, pid, args, start_ticks=1000):
+    def _fake_proc(self, root, pid, args, start_ticks=1000, uid=None,
+                   status=True):
+        if uid is None:
+            uid = os.getuid()
         d = os.path.join(root, str(pid))
         os.makedirs(d)
         with open(os.path.join(d, "cmdline"), "wb") as f:
@@ -386,8 +397,40 @@ class TestProcessScan(unittest.TestCase):
         fields = ["S", "1", str(pid)] + ["0"] * 16 + [str(start_ticks)]
         with open(os.path.join(d, "stat"), "w") as f:
             f.write("%d (bash) %s\n" % (pid, " ".join(fields)))
-        with open(os.path.join(d, "status"), "w") as f:
-            f.write("Uid:\t1001\t1001\t1001\t1001\n")
+        if status:
+            with open(os.path.join(d, "status"), "w") as f:
+                f.write("Uid:\t%d\t%d\t%d\t%d\n" % (uid, uid, uid, uid))
+
+    def test_scan_ignores_other_users_and_unreadable_uid(self):
+        root = tempfile.mkdtemp(dir=_TMP, prefix="proc-uid-")
+        with open(os.path.join(root, "stat"), "w") as f:
+            f.write("btime 1700000000\n")
+        me = os.getuid()
+        self._fake_proc(root, 201, ["bash", "/opt/stealeam/record.sh",
+                                    "https://chaturbate.com/mine/"])
+        self._fake_proc(root, 202, ["bash", "/opt/stealeam/record.sh",
+                                    "https://chaturbate.com/theirs/"],
+                        uid=me + 1)
+        self._fake_proc(root, 203, ["bash", "/opt/stealeam/record.sh",
+                                    "https://chaturbate.com/nostatus/"],
+                        status=False)
+        found = recorderd.scan_record_processes(proc_root=root)
+        self.assertEqual([p["streamer"] for p in found], ["chaturbate:mine"])
+        self.assertEqual(found[0]["uid"], me)
+        # An explicit uid selects that user's processes only.
+        other = recorderd.scan_record_processes(proc_root=root, uid=me + 1)
+        self.assertEqual([p["streamer"] for p in other], ["chaturbate:theirs"])
+
+    def test_scan_still_identifies_generic_recordings(self):
+        # Detection (concurrency count / listing) must see SSH-started
+        # generic recordings even while generic starts are disabled.
+        root = tempfile.mkdtemp(dir=_TMP, prefix="proc-gen-")
+        self._fake_proc(root, 301, ["bash", "/opt/stealeam/record.sh",
+                                    "https://example.com/live/x"])
+        self.assertFalse(recorderd.ALLOW_GENERIC_URLS)
+        found = recorderd.scan_record_processes(proc_root=root)
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0]["streamer"].startswith("generic:"))
 
     def test_scan_finds_ssh_recording_and_skips_sudo_parent(self):
         root = os.path.join(_TMP, "proc")
@@ -1156,3 +1199,645 @@ class TestTabsMobileSettings(unittest.TestCase):
         self.assertIn("ディスク使用量", page)
         self.assertIn("再起動", page)
         self.assertIn("秘密の設定はここに表示しない", page)
+        self.assertIn("ALLOW_GENERIC_URLS", page)
+
+
+class TestSecurityHardening(unittest.TestCase):
+    """Regression tests for the 2026-12-25 security audit fixes."""
+
+    def setUp(self):
+        for path in (recorderd.WATCHLIST_FILE, recorderd.WATCH_DISABLED_FILE,
+                     recorderd.AUTO_WATCH_FILE, recorderd.STOPPED_RECORDINGS_FILE):
+            if os.path.exists(path):
+                os.remove(path)
+        self.m = recorderd.Manager()
+
+    def tearDown(self):
+        for name in list(self.m.active):
+            self.m.stop_recording(name)
+        wait_until(lambda: not self.m.active)
+
+    # --- M1: generic provider disabled by default -------------------------
+    def test_generic_start_refused_by_default(self):
+        self.assertFalse(recorderd.ALLOW_GENERIC_URLS)
+        key = recorderd.providers.parse_channel_input(
+            "https://example.com/live/x", allow_generic=True).key
+        ok, msg = self.m.start_recording(
+            key, "manual", url="https://example.com/live/x")
+        self.assertFalse(ok)
+        self.assertIn("ALLOW_GENERIC_URLS", msg)
+        # Resume of a stored generic entry (no URL argument) is refused too.
+        ok, _ = self.m.start_recording(key, "resume")
+        self.assertFalse(ok)
+        self.assertEqual(self.m.active, {})
+
+    def test_known_key_with_foreign_url_refused(self):
+        ok, _ = self.m.start_recording(
+            "chaturbate:alice", "manual", url="https://evil.example/stream")
+        self.assertFalse(ok)
+        ok, _ = self.m.start_recording(
+            "chaturbate:alice", "manual",
+            url="https://www.twitch.tv/alice")
+        self.assertFalse(ok)
+        ok, _ = self.m.start_recording(
+            "chaturbate:alice", "manual", url="https://chaturbate.com/alice/")
+        self.assertTrue(ok)
+
+    def test_generic_start_allowed_when_enabled(self):
+        orig = recorderd.ALLOW_GENERIC_URLS
+        recorderd.ALLOW_GENERIC_URLS = True
+        try:
+            url = "https://example.com/live/enabled"
+            key = recorderd.streamer_from_input(url)
+            self.assertTrue(key.startswith("generic:"))
+            ok, msg = self.m.start_recording(key, "manual", url=url)
+            self.assertTrue(ok, msg)
+        finally:
+            recorderd.ALLOW_GENERIC_URLS = orig
+
+    def test_record_sh_refuses_generic_url(self):
+        script = os.path.join(os.path.dirname(__file__), "..",
+                              "scripts", "record.sh")
+        tmp = tempfile.mkdtemp(dir=_TMP, prefix="recsh-")
+        conf = os.path.join(tmp, "stealeam.conf")
+        with open(conf, "w") as f:
+            f.write("BASE_DIR=%s\n" % os.path.join(tmp, "rec"))
+        env = dict(os.environ, RECORDER_CONF=conf)
+        env.pop("ALLOW_GENERIC_URLS", None)
+        for args in (["https://example.com/live/x"],
+                     ["--channel-key", "chaturbate:alice",
+                      "https://example.com/live/x"]):
+            out = subprocess.run(["bash", script] + args, env=env,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, timeout=60)
+            self.assertEqual(out.returncode, 2, out.stdout.decode())
+        # Refused before any recording directory is created.
+        self.assertFalse(os.path.exists(os.path.join(tmp, "rec")))
+        out = subprocess.run(["bash", script, "https://example.com/live/x"],
+                             env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, timeout=60)
+        self.assertIn("ALLOW_GENERIC_URLS", out.stdout.decode())
+
+    # --- L6: password not in the environment ------------------------------
+    def test_password_removed_from_environment(self):
+        self.assertEqual(recorderd.WEB_PASSWORD, "test-password")
+        self.assertNotIn("WEB_PASSWORD", os.environ)
+
+    def test_child_env_never_carries_password(self):
+        os.environ["WEB_PASSWORD"] = "leak-check"  # e.g. re-added by a library
+        try:
+            env = recorderd.child_env()
+        finally:
+            os.environ.pop("WEB_PASSWORD", None)
+        self.assertNotIn("WEB_PASSWORD", env)
+        self.assertEqual(env["RECORDER_CONF"], recorderd.CONF_PATH)
+
+    def test_spawned_recorder_has_no_password(self):
+        dump = os.path.join(_TMP, "child-env.txt")
+        if os.path.exists(dump):
+            os.remove(dump)
+        script = os.path.join(_TMP, "env-dump-record.sh")
+        with open(script, "w") as f:
+            f.write('#!/usr/bin/env bash\nenv > "%s"\n' % dump)
+        os.chmod(script, 0o755)
+        orig = recorderd.RECORD_SCRIPT
+        recorderd.RECORD_SCRIPT = script
+        try:
+            ok, msg = self.m.start_recording("chaturbate:envcheck", "manual")
+            self.assertTrue(ok, msg)
+            self.assertTrue(wait_until(
+                lambda: os.path.exists(dump) and os.path.getsize(dump) > 0))
+            wait_until(lambda: not self.m.active)
+        finally:
+            recorderd.RECORD_SCRIPT = orig
+        with open(dump) as f:
+            content = f.read()
+        self.assertNotIn("WEB_PASSWORD", content)
+        self.assertNotIn("test-password", content)
+
+    # --- M4: bind policy --------------------------------------------------
+    def test_bind_policy(self):
+        policy = recorderd.check_bind_policy
+        for host in ("127.0.0.1", "127.0.0.2", "::1", "localhost"):
+            self.assertEqual(policy(host, "", "", False), (False, None), host)
+        for host in ("0.0.0.0", "", "::", "192.168.1.5", "100.64.0.1"):
+            use_tls, err = policy(host, "", "", False)
+            self.assertFalse(use_tls)
+            self.assertIsNotNone(err, host)
+            self.assertEqual(policy(host, "", "", True), (False, None), host)
+            self.assertEqual(policy(host, "/c.pem", "/k.pem", False),
+                             (True, None), host)
+        # Half a TLS config is always an error, even on loopback.
+        self.assertIsNotNone(policy("127.0.0.1", "/c.pem", "", False)[1])
+        self.assertIsNotNone(policy("0.0.0.0", "", "/k.pem", True)[1])
+
+    def _with_web(self, **overrides):
+        names = ("WEB_HOST", "WEB_TLS_CERT", "WEB_TLS_KEY",
+                 "WEB_ALLOW_PLAINTEXT", "WEB_PORT")
+        saved = {n: getattr(recorderd, n) for n in names}
+        for n, v in overrides.items():
+            setattr(recorderd, n, v)
+        return saved
+
+    def _restore_web(self, saved):
+        for n, v in saved.items():
+            setattr(recorderd, n, v)
+
+    def test_main_refuses_plaintext_non_loopback(self):
+        cases = [
+            dict(WEB_HOST="0.0.0.0", WEB_TLS_CERT="", WEB_TLS_KEY="",
+                 WEB_ALLOW_PLAINTEXT=False),
+            dict(WEB_HOST="127.0.0.1", WEB_TLS_CERT="/x.pem", WEB_TLS_KEY="",
+                 WEB_ALLOW_PLAINTEXT=False),
+            dict(WEB_HOST="0.0.0.0",
+                 WEB_TLS_CERT=os.path.join(_TMP, "missing-cert.pem"),
+                 WEB_TLS_KEY=os.path.join(_TMP, "missing-key.pem"),
+                 WEB_ALLOW_PLAINTEXT=False),
+        ]
+        for case in cases:
+            saved = self._with_web(**case)
+            try:
+                # Returns before binding a socket or starting threads.
+                self.assertEqual(recorderd.main(), recorderd.EXIT_CONFIG, case)
+            finally:
+                self._restore_web(saved)
+
+    # --- M3: header timeout / connection limit ----------------------------
+    def _serve(self, **kwargs):
+        import threading
+        server = recorderd.LimitedHTTPServer(
+            ("127.0.0.1", 0), recorderd.Handler, **kwargs)
+        thread = threading.Thread(target=server.serve_forever,
+                                  kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def test_idle_connection_closed_by_header_timeout(self):
+        import socket
+        orig = recorderd.Handler.timeout
+        recorderd.Handler.timeout = 1
+        try:
+            server = self._serve(max_connections=4)
+            s = socket.create_connection(server.server_address, timeout=10)
+            started = time.time()
+            data = s.recv(1024)  # send nothing; server must give up
+            elapsed = time.time() - started
+            s.close()
+        finally:
+            recorderd.Handler.timeout = orig
+        self.assertEqual(data, b"")
+        self.assertLess(elapsed, 8)
+
+    def test_connection_limit_rejects_extra_connections(self):
+        import socket
+        server = self._serve(max_connections=1)
+        first = socket.create_connection(server.server_address, timeout=10)
+        time.sleep(0.3)  # let the first connection take the only slot
+        second = socket.create_connection(server.server_address, timeout=10)
+        try:
+            data = second.recv(1024)
+        except ConnectionResetError:
+            data = b""
+        second.close()
+        self.assertEqual(data, b"")
+        # The first connection is still served normally (401, no auth).
+        first.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+        reply = first.recv(1024)
+        first.close()
+        self.assertTrue(reply.startswith(b"HTTP/1.0 401"), reply[:40])
+        # The slot is released afterwards.
+        self.assertTrue(wait_until(lambda: server._conn_sem.acquire(blocking=False)))
+        server._conn_sem.release()
+
+    def test_tls_server(self):
+        import shutil
+        import socket
+        import ssl
+        openssl = shutil.which("openssl")
+        if not openssl:
+            self.skipTest("openssl CLI not available to make a test certificate")
+        tmp = tempfile.mkdtemp(dir=_TMP, prefix="tls-")
+        cert = os.path.join(tmp, "cert.pem")
+        key = os.path.join(tmp, "key.pem")
+        out = subprocess.run(
+            [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", key, "-out", cert, "-days", "1",
+             "-subj", "/CN=localhost"],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        if out.returncode != 0:
+            self.skipTest("openssl could not create a certificate")
+        server = self._serve(max_connections=4,
+                             ssl_context=recorderd.make_tls_context(cert, key),
+                             handshake_timeout=5)
+        client_ctx = ssl.create_default_context()
+        client_ctx.check_hostname = False
+        client_ctx.verify_mode = ssl.CERT_NONE
+        raw = socket.create_connection(server.server_address, timeout=10)
+        with client_ctx.wrap_socket(raw, server_hostname="localhost") as s:
+            s.sendall(b"GET / HTTP/1.0\r\nHost: x\r\n\r\n")
+            reply = s.recv(1024)
+        self.assertTrue(reply.startswith(b"HTTP/1.0 401"), reply[:40])
+        # A plain-HTTP client gets no HTTP response from the TLS port.
+        raw = socket.create_connection(server.server_address, timeout=10)
+        raw.sendall(b"GET / HTTP/1.0\r\n\r\n")
+        try:
+            reply = raw.recv(1024)
+        except ConnectionResetError:
+            reply = b""
+        raw.close()
+        self.assertFalse(reply.startswith(b"HTTP/"))
+
+
+def _basic_auth_header():
+    import base64
+    token = base64.b64encode(
+        ("%s:%s" % (recorderd.WEB_USER, recorderd.WEB_PASSWORD)).encode())
+    return "Basic " + token.decode()
+
+
+class TestHttpDeadlines(unittest.TestCase):
+    """M3: the header timeout is a TOTAL receive deadline (slowloris), while
+    authenticated response bodies (/media Range, /live) are not cut by it."""
+
+    HEADER_TIMEOUT = 1
+
+    def setUp(self):
+        self._orig_timeout = recorderd.Handler.timeout
+        recorderd.Handler.timeout = self.HEADER_TIMEOUT
+        self.addCleanup(setattr, recorderd.Handler, "timeout",
+                        self._orig_timeout)
+
+    def _serve(self, **kwargs):
+        import threading
+        kwargs.setdefault("max_connections", 8)
+        server = recorderd.LimitedHTTPServer(
+            ("127.0.0.1", 0), recorderd.Handler, **kwargs)
+        thread = threading.Thread(target=server.serve_forever,
+                                  kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def _trickle_until_closed(self, sock, first, limit=8.0):
+        """Send `first`, then one byte every 0.2s.  Returns (elapsed, data
+        received before the server closed)."""
+        import socket
+        sock.sendall(first)
+        sock.settimeout(0.2)
+        started = time.time()
+        received = b""
+        while time.time() - started < limit:
+            try:
+                sock.sendall(b"a")
+            except (BrokenPipeError, ConnectionResetError):
+                break
+            try:
+                chunk = sock.recv(4096)
+            except socket.timeout:
+                continue
+            except ConnectionResetError:
+                break
+            if not chunk:
+                break
+            received += chunk
+        return time.time() - started, received
+
+    def test_trickled_headers_hit_total_deadline(self):
+        import socket
+        server = self._serve()
+        s = socket.create_connection(server.server_address, timeout=10)
+        self.addCleanup(s.close)
+        # Each byte arrives well within the per-recv timeout (1s), so only
+        # a total deadline can end this.
+        elapsed, received = self._trickle_until_closed(
+            s, b"GET / HTTP/1.1\r\nHost: x\r\nAuthorization: "
+               + _basic_auth_header().encode() + b"\r\nX-Slow: ")
+        self.assertLess(elapsed, 5, "slowloris connection was not closed")
+        # Partial headers must not be processed (no response at all).
+        self.assertEqual(received, b"")
+
+    def test_trickled_post_body_hits_total_deadline(self):
+        import socket
+        server = self._serve()
+        s = socket.create_connection(server.server_address, timeout=10)
+        self.addCleanup(s.close)
+        elapsed, received = self._trickle_until_closed(
+            s, b"POST /progress HTTP/1.1\r\nHost: x\r\nAuthorization: "
+               + _basic_auth_header().encode()
+               + b"\r\nContent-Length: 4000\r\n\r\n")
+        self.assertLess(elapsed, 5, "slow POST body was not cut off")
+        self.assertEqual(received, b"")
+
+    def test_negative_content_length_rejected(self):
+        import http.client
+        server = self._serve()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=10)
+        self.addCleanup(conn.close)
+        conn.putrequest("POST", "/progress")
+        conn.putheader("Authorization", _basic_auth_header())
+        conn.putheader("Content-Length", "-1")
+        conn.endheaders()
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 400)
+
+    def test_expire_deadlines_shuts_down_socket(self):
+        import socket
+
+        class Stub:
+            deadline_expired = False
+
+        server = self._serve()
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        stub = Stub()
+        server.arm_deadline(a, 30, stub)
+        self.assertEqual(server.expire_deadlines(now=time.monotonic()), 0)
+        server.disarm_deadline(a)
+        self.assertEqual(server.expire_deadlines(now=time.monotonic() + 60), 0)
+        server.arm_deadline(a, 30, stub)
+        self.assertEqual(server.expire_deadlines(now=time.monotonic() + 60), 1)
+        self.assertTrue(stub.deadline_expired)
+        b.settimeout(2)
+        self.assertEqual(b.recv(10), b"")
+
+    def test_media_range_stream_survives_pause_beyond_header_timeout(self):
+        import http.client
+        directory = os.path.join(recorderd.BASE_DIR, "chaturbate__streamcheck")
+        os.makedirs(directory, exist_ok=True)
+        name = "2026-12-25_0000_streamcheck.mp4"
+        size = 24 * 1024 * 1024  # larger than loopback socket buffers
+        with open(os.path.join(directory, name), "wb") as f:
+            f.write(os.urandom(1024) * (size // 1024))
+        server = self._serve()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=30)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/media/chaturbate__streamcheck/" + name,
+                     headers={"Authorization": _basic_auth_header(),
+                              "Range": "bytes=0-"})
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 206)
+        first = resp.read(64 * 1024)
+        # Like a paused <video>: stop reading for well over the header
+        # timeout (and the deadline watchdog interval).
+        time.sleep(self.HEADER_TIMEOUT * 2.5)
+        rest = resp.read()
+        self.assertEqual(len(first) + len(rest), size)
+        # A follow-up request is served normally (the server speaks
+        # HTTP/1.0, so http.client transparently reconnects).
+        conn.request("GET", "/media/chaturbate__streamcheck/" + name,
+                     headers={"Authorization": _basic_auth_header(),
+                              "Range": "bytes=0-99"})
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 206)
+        self.assertEqual(len(resp.read()), 100)
+
+    def test_connection_released_after_response(self):
+        import socket
+        server = self._serve()
+        s = socket.create_connection(server.server_address, timeout=10)
+        self.addCleanup(s.close)
+        s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        reply = b""
+        while b"\r\n\r\n" not in reply:
+            reply += s.recv(4096)
+        self.assertIn(b" 401 ", reply.split(b"\r\n", 1)[0])
+        started = time.time()
+        while s.recv(4096):  # drain the 401 body, then wait for the close
+            pass
+        self.assertLess(time.time() - started, 5)
+
+    def test_live_stream_not_cut_by_header_timeout(self):
+        import http.client
+        import threading
+        path = os.path.join(_TMP, "live-deadline.ts")
+        with open(path, "wb") as f:
+            f.write(b"x" * 1000)
+        streamer = "chaturbate:livedeadline"
+        recorderd.MANAGER.active_all = lambda: [
+            {"streamer": streamer, "path": path}]
+        self.addCleanup(delattr, recorderd.MANAGER, "active_all")
+        orig_open = recorderd.open_live_stream
+        gap = self.HEADER_TIMEOUT * 2.5
+
+        def fake_open_live_stream(p, from_start=False, still_recording=None):
+            # Output with a gap longer than the header timeout, like a
+            # live encoder waiting for the next fragment.
+            proc = subprocess.Popen(
+                ["sh", "-c", "printf AAAA; sleep %s; printf BBBB" % gap],
+                stdout=subprocess.PIPE)
+            return proc, threading.Event(), None
+
+        recorderd.open_live_stream = fake_open_live_stream
+        self.addCleanup(setattr, recorderd, "open_live_stream", orig_open)
+        server = self._serve()
+        conn = http.client.HTTPConnection(*server.server_address, timeout=30)
+        self.addCleanup(conn.close)
+        conn.request("GET", "/live/" + streamer,
+                     headers={"Authorization": _basic_auth_header()})
+        resp = conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(resp.read(), b"AAAABBBB")
+
+
+_FAKE_DF = r'''#!/usr/bin/env bash
+# Test stand-in for "df -P -B1 -- DIR" (arguments ignored).
+total=$FAKE_DF_TOTAL
+if [ -n "${FAKE_DF_STATIC_USED:-}" ]; then
+  used=$FAKE_DF_STATIC_USED
+else
+  used=$(( ${FAKE_DF_OTHER:-0} + $(du -sb "$FAKE_DF_DIR" | cut -f1) ))
+fi
+avail=$(( total - used ))
+pct=$(( (used * 100 + total - 1) / total ))
+echo "Filesystem 1-blocks Used Available Capacity Mounted on"
+echo "fake $total $used $avail ${pct}% /fake"
+'''
+
+
+class TestCleanupSafety(unittest.TestCase):
+    """M2: cleanup.sh data-loss guards (disk usage measured by a fake df)."""
+
+    MB = 1000 * 1000
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp(dir=_TMP, prefix="cleanup-safety-")
+        self.base = os.path.join(self.root, "rec")
+        self.state = os.path.join(self.root, "state")
+        os.makedirs(self.base)
+        os.makedirs(self.state)
+        self.favorites = os.path.join(self.state, "favorites.txt")
+        with open(self.favorites, "w") as f:
+            f.write("# favorites\n")
+        self.bin = os.path.join(self.root, "bin")
+        os.makedirs(self.bin)
+        fake_df = os.path.join(self.bin, "df")
+        with open(fake_df, "w") as f:
+            f.write(_FAKE_DF)
+        os.chmod(fake_df, 0o755)
+        self.held = []
+        self.addCleanup(lambda: [f.close() for f in self.held])
+
+    def _file(self, rel, age_days, size=None):
+        path = os.path.join(self.base, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"x" * (size or self.MB))
+        t = time.time() - age_days * 86400
+        os.utime(path, (t, t))
+        return path
+
+    def _run(self, max_pct, total, extra_env=None, **conf):
+        conf_path = os.path.join(self.root, "stealeam.conf")
+        values = dict(BASE_DIR=self.base, STATE_DIR=self.state,
+                      FAVORITES_FILE=self.favorites, RETENTION_DAYS=30,
+                      MAX_DISK_PCT=max_pct)
+        values.update(conf)
+        with open(conf_path, "w") as f:
+            for k, v in values.items():
+                f.write("%s=%s\n" % (k, v))
+        env = dict(os.environ, RECORDER_CONF=conf_path,
+                   PATH=self.bin + os.pathsep + os.environ["PATH"],
+                   FAKE_DF_TOTAL=str(total), FAKE_DF_DIR=self.base)
+        env.update(extra_env or {})
+        script = os.path.join(os.path.dirname(__file__), "..",
+                              "scripts", "cleanup.sh")
+        out = subprocess.run(["bash", script], env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             timeout=60)
+        return out.returncode, out.stdout.decode("utf-8", "replace")
+
+    def _hold_session_lock(self, directory, age_days):
+        import fcntl
+        lock = os.path.join(self.base, directory, ".record.lock")
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        f = open(lock, "a")
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        self.held.append(f)
+        t = time.time() - age_days * 86400
+        os.utime(lock, (t, t))
+        return lock
+
+    def _scenario(self):
+        files = {
+            "open": self._file("chaturbate__d/open.mp4", 40),
+            "ancient": self._file("chaturbate__a/ancient.mp4", 40),
+            "old1": self._file("chaturbate__a/old1.mp4", 5),
+            "fav": self._file("chaturbate__a/fav.mp4", 4),
+            "older": self._file("chaturbate__b/older.mp4", 3.5),
+            "old3": self._file("chaturbate__a/old3.mp4", 3),
+            "seg1": self._file("chaturbate__b/seg1.mp4", 2),
+            "recent": self._file("chaturbate__c/recent.mp4", 0),
+        }
+        with open(self.favorites, "a") as f:
+            f.write("chaturbate__a/fav.mp4\n")
+        self.held.append(open(files["open"], "rb"))  # e.g. being played
+        self._hold_session_lock("chaturbate__b", 2.5)  # recording since 2.5d
+        return files
+
+    def test_disk_cleanup_respects_guards(self):
+        files = self._scenario()
+        # After retention: 7 MB of recordings on a 10 MB disk (70%).  Under
+        # 55% needs two deletions; eligible oldest-first are old1, older.
+        rc, out = self._run(55, 10 * self.MB)
+        self.assertEqual(rc, 0, out)
+        gone = {k for k, p in files.items() if not os.path.exists(p)}
+        self.assertEqual(gone, {"ancient", "old1", "older"}, out)
+        self.assertIn("keep open (retention)", out)
+        self.assertIn("keep favorite (disk)", out)
+        self.assertIn("keep current recording session (disk)", out)
+
+    def test_session_lock_detected_without_proc_visibility(self):
+        # Docker: the cleanup container cannot see the recorder's /proc,
+        # but the flock on .record.lock is still visible.
+        files = self._scenario()
+        empty_proc = os.path.join(self.root, "empty-proc")
+        os.makedirs(empty_proc)
+        rc, out = self._run(55, 10 * self.MB,
+                            extra_env={"STEALEAM_TEST_PROC_ROOT": empty_proc})
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(os.path.exists(files["seg1"]), out)
+        self.assertIn("keep current recording session (disk)", out)
+
+    def test_refuses_when_pressure_is_not_from_recordings(self):
+        files = [self._file("chaturbate__a/f%d.mp4" % i, 5 - i)
+                 for i in range(5)]
+        # 90 MB of something else + 5 MB of recordings on 100 MB: even
+        # deleting every recording cannot get under 85%.
+        rc, out = self._run(85, 100 * self.MB,
+                            extra_env={"FAKE_DF_OTHER": str(90 * self.MB)})
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(all(os.path.exists(p) for p in files), out)
+        self.assertIn("Refusing to delete", out)
+
+    def test_stops_when_usage_does_not_drop(self):
+        files = [self._file("chaturbate__a/f%d.mp4" % i, 6 - i)
+                 for i in range(6)]
+        rc, out = self._run(85, 10 * self.MB,
+                            extra_env={"FAKE_DF_STATIC_USED": str(9 * self.MB)})
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(sum(os.path.exists(p) for p in files), 3, out)
+        self.assertIn("did not decrease", out)
+
+    def test_per_run_deletion_cap(self):
+        files = [self._file("chaturbate__a/f%d.mp4" % i, 6 - i)
+                 for i in range(6)]
+        rc, out = self._run(30, 10 * self.MB, CLEANUP_MAX_DELETE=1)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(sum(os.path.exists(p) for p in files), 5, out)
+        self.assertIn("deletion cap reached", out)
+        rc, out = self._run(30, 10 * self.MB, CLEANUP_MAX_DELETE=0)
+        self.assertEqual(sum(os.path.exists(p) for p in files), 5, out)
+        self.assertIn("disabled", out)
+
+    def test_scan_failure_deletes_nothing(self):
+        old = self._file("chaturbate__a/ancient.mp4", 40)
+        rc, out = self._run(0, 10 * self.MB, extra_env={
+            "STEALEAM_TEST_PROC_ROOT": os.path.join(self.root, "missing")})
+        self.assertNotEqual(rc, 0, out)
+        self.assertTrue(os.path.exists(old), out)
+        self.assertIn("refusing to delete anything", out)
+
+    def test_unreadable_favorites_deletes_nothing(self):
+        if os.getuid() == 0:
+            self.skipTest("root can read any file")
+        old = self._file("chaturbate__a/ancient.mp4", 40)
+        os.chmod(self.favorites, 0)
+        self.addCleanup(os.chmod, self.favorites, 0o600)
+        rc, out = self._run(0, 10 * self.MB)
+        self.assertNotEqual(rc, 0, out)
+        self.assertTrue(os.path.exists(old), out)
+
+
+class TestRecordShEnvironment(unittest.TestCase):
+    """L6 + M1: record.sh drops WEB_PASSWORD before spawning yt-dlp, and
+    generic URLs still work when explicitly enabled."""
+
+    def test_password_not_passed_to_ytdlp_and_generic_opt_in_works(self):
+        tmp = tempfile.mkdtemp(dir=_TMP, prefix="recsh-env-")
+        dump = os.path.join(tmp, "ytdlp-env.txt")
+        fake_ytdlp = os.path.join(tmp, "yt-dlp")
+        with open(fake_ytdlp, "w") as f:
+            f.write('#!/usr/bin/env bash\nenv > "%s"\nexit 1\n' % dump)
+        os.chmod(fake_ytdlp, 0o755)
+        conf = os.path.join(tmp, "stealeam.conf")
+        with open(conf, "w") as f:
+            f.write("BASE_DIR=%s\nYTDLP=%s\nRECONNECT_MAX=0\n"
+                    "ALLOW_GENERIC_URLS=1\n"
+                    % (os.path.join(tmp, "rec"), fake_ytdlp))
+        env = dict(os.environ, RECORDER_CONF=conf,
+                   WEB_PASSWORD="must-not-leak")
+        script = os.path.join(os.path.dirname(__file__), "..",
+                              "scripts", "record.sh")
+        # Literal public IP: passes the URL boundary check without DNS.
+        out = subprocess.run(["bash", script, "https://1.1.1.1/live/x"],
+                             env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, timeout=60)
+        self.assertTrue(os.path.exists(dump), out.stdout.decode())
+        with open(dump) as f:
+            content = f.read()
+        self.assertNotIn("WEB_PASSWORD", content)
+        self.assertNotIn("must-not-leak", content)

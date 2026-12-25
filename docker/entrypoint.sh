@@ -42,7 +42,7 @@ fi
 # which is why /tmp must not be mounted noexec).
 mkdir -p /run/stealeam /tmp/home /tmp/cache
 
-python3 - <<'PY'
+python3 -I - <<'PY'
 import os
 import sys
 
@@ -83,13 +83,27 @@ DEFAULTS = {
     "LIVE_MAX_STREAMS": "4",
     "RECORD_SCRIPT": "/opt/stealeam/record.sh",
     "LIMIT_RATE": "",
+    "ALLOW_GENERIC_URLS": "0",
+    "CLEANUP_MAX_DELETE": "50",
+    "CLEANUP_RECENT_MIN": "15",
+    "WEB_HEADER_TIMEOUT_SEC": "30",
+    "WEB_MAX_CONNECTIONS": "32",
+    # The container must bind 0.0.0.0 for Docker port publishing, which
+    # recorderd refuses without TLS unless plain HTTP is acknowledged.
+    # It is acknowledged here because compose.yaml publishes the port on
+    # the host loopback only.  TLS inside the container is not wired up;
+    # terminate HTTPS in a reverse proxy on the host instead.
+    "WEB_ALLOW_PLAINTEXT": "1",
+    "WEB_TLS_CERT": "",
+    "WEB_TLS_KEY": "",
 }
 # Paths that must point at the container layout no matter what the mounted
 # config or environment says; otherwise recordings/state would land on the
 # read-only root filesystem or outside the volumes and be lost.
 FORCED = {
     "BASE_DIR", "STATE_DIR", "YTDLP", "FFMPEG", "FFPROBE", "COOKIES",
-    "WEB_HOST", "WEB_PORT", "RECORD_SCRIPT", "THUMB_DIR",
+    "WEB_HOST", "WEB_PORT", "WEB_ALLOW_PLAINTEXT", "WEB_TLS_CERT",
+    "WEB_TLS_KEY", "RECORD_SCRIPT", "THUMB_DIR",
     "WATCHLIST_FILE", "WATCH_DISABLED_FILE", "AUTO_WATCH_FILE",
     "FAVORITES_FILE", "PROGRESS_FILE", "STOPPED_RECORDINGS_FILE",
 }
@@ -168,7 +182,9 @@ for key in BASE_DIR FORMAT DEFAULT_PROVIDER RETENTION_DAYS MAX_DISK_PCT \
            RECORDINGS_LIMIT THUMB_DIR AUTO_WATCH_RECORDED AUTO_WATCH_FILE \
            FAVORITES_FILE PROGRESS_FILE STOPPED_RECORDINGS_FILE \
            STOPPED_BOOTSTRAP_WINDOW_SEC LIVE_TAIL_BYTES LIVE_MAX_STREAMS \
-           RECORD_SCRIPT LIMIT_RATE; do
+           RECORD_SCRIPT LIMIT_RATE ALLOW_GENERIC_URLS CLEANUP_MAX_DELETE \
+           CLEANUP_RECENT_MIN WEB_HEADER_TIMEOUT_SEC WEB_MAX_CONNECTIONS \
+           WEB_ALLOW_PLAINTEXT WEB_TLS_CERT WEB_TLS_KEY; do
   unset "$key"
 done
 [ -n "${WEB_USER:-}" ] || unset WEB_USER
@@ -223,9 +239,12 @@ case "$MODE" in
     setup_cookies
     echo "stealeam: WebUI on container 0.0.0.0:8787;" \
          "compose publishes it on host 127.0.0.1:8787 only"
-    exec python3 /opt/stealeam/recorderd.py
+    # -I: isolated mode (ignores PYTHON* env vars, so keep output
+    # unbuffered and bytecode off with explicit -u / -B).
+    exec python3 -I -u -B /opt/stealeam/recorderd.py
     ;;
   cleanup-loop)
+    unset WEB_PASSWORD
     interval="${CLEANUP_INTERVAL_SEC:-86400}"
     case "$interval" in
       *[!0-9]*|"") echo "error: CLEANUP_INTERVAL_SEC must be a number" >&2
@@ -251,10 +270,12 @@ case "$MODE" in
     ;;
   record)
     shift
+    unset WEB_PASSWORD  # only recorderd needs it
     setup_cookies
     exec /opt/stealeam/record.sh "$@"
     ;;
   *)
+    unset WEB_PASSWORD  # only recorderd needs it
     exec "$@"
     ;;
 esac

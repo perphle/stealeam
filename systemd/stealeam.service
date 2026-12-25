@@ -7,9 +7,17 @@ Wants=network-online.target
 Type=simple
 User=stealeam
 Group=stealeam
-ExecStart=/usr/bin/python3 /opt/stealeam/recorderd.py
+# -I: isolated mode (no PYTHON* env vars, user site-packages or CWD).
+ExecStart=/usr/bin/python3 -I /opt/stealeam/recorderd.py
 Restart=on-failure
 RestartSec=10
+# Exit 78 = configuration refused (e.g. non-loopback WEB_HOST without
+# TLS or WEB_ALLOW_PLAINTEXT=1); restarting would not help.
+RestartPreventExitStatus=78
+# Upper bound on processes+threads in this unit (HTTP threads, recorders
+# and their yt-dlp/ffmpeg children).  WEB_MAX_CONNECTIONS (default 32)
+# caps the HTTP side; raise this if you raise MAX_CONCURRENT a lot.
+TasksMax=256
 # Allow time to SIGTERM recordings and finish remux on shutdown.
 TimeoutStopSec=300
 KillMode=mixed

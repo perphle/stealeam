@@ -5,7 +5,10 @@
 # The channel key decides the storage directory
 # (BASE_DIR/<provider>__<channel>/) and which provider's status check is
 # used for auto-reconnect.  Without --channel-key the URL is classified
-# by app/providers.py.  Only providers with a verified status source get
+# by app/providers.py.  With --channel-key the URL must still belong to
+# the same provider.  URLs of unsupported sites (the "generic" provider)
+# are refused unless ALLOW_GENERIC_URLS=1 is set in the config or
+# environment.  Only providers with a verified status source get
 # status-based reconnect decisions; for others a yt-dlp exit is retried
 # up to RECONNECT_MAX times and then given up.
 #
@@ -13,6 +16,10 @@
 # faststart .mp4 (stream-copy, no re-encode) when a segment ends.
 # SIGTERM/SIGINT stops recording and still remuxes what was captured.
 set -uo pipefail
+# The WebUI password is never needed here; do not pass it on to yt-dlp /
+# ffmpeg (e.g. `docker compose exec recorder record.sh ...` inherits the
+# container environment, which carries WEB_PASSWORD).
+unset WEB_PASSWORD
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR=""
@@ -42,6 +49,8 @@ RECONNECT_MAX="${RECONNECT_MAX:-30}"
 RECONNECT_DELAY="${RECONNECT_DELAY:-5}"
 case "$RECONNECT_MAX" in *[!0-9]*|"") RECONNECT_MAX=30 ;; esac
 case "$RECONNECT_DELAY" in *[!0-9]*|"") RECONNECT_DELAY=5 ;; esac
+# Fail-closed: only an explicit "1" enables unverified generic URLs.
+ALLOW_GENERIC_URLS="${ALLOW_GENERIC_URLS:-0}"
 
 CHANNEL_KEY=""
 URL=""
@@ -58,24 +67,43 @@ if [ -z "$URL" ]; then
   exit 2
 fi
 
-if ! python3 "$APP_DIR/url_safety.py" "$URL"; then
-  exit 2
-fi
-
-RESOLVED="$(python3 - "$APP_DIR" "$URL" "$CHANNEL_KEY" <<'PY'
+# python3 -I: isolated mode (ignore PYTHON* env vars, user site-packages
+# and the current directory), so nothing in the environment or CWD can
+# inject modules.  APP_DIR is added to sys.path explicitly where needed.
+# Channel/provider gating runs first (no network), then the URL safety
+# check (which resolves DNS).
+RESOLVED="$(python3 -I - "$APP_DIR" "$URL" "$CHANNEL_KEY" "$ALLOW_GENERIC_URLS" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
 import providers
 url, key = sys.argv[2], sys.argv[3]
-channel = providers.channel_from_key(key) if key else providers.parse_channel_input(url)
-if channel is None:
+allow_generic = providers.generic_allowed(sys.argv[4])
+url_channel = providers.parse_channel_input(url, allow_generic=allow_generic)
+if url_channel is None:
+    if not allow_generic and providers.parse_channel_input(
+            url, allow_generic=True) is not None:
+        print("error: URLs of unsupported sites (generic provider) are "
+              "disabled; set ALLOW_GENERIC_URLS=1 to allow them at your "
+              "own risk", file=sys.stderr)
     sys.exit(1)
+if key:
+    channel = providers.channel_from_key(key)
+    if channel is None or channel.provider_id != url_channel.provider_id:
+        print("error: --channel-key provider does not match the URL",
+              file=sys.stderr)
+        sys.exit(1)
+else:
+    channel = url_channel
 print(channel.key)
 print(channel.storage_dir)
 print(channel.channel_id)
 print("1" if providers.supports_polling(channel.key) else "0")
 PY
 )" || { echo "error: cannot identify channel from URL/key" >&2; exit 2; }
+
+if ! python3 -I "$APP_DIR/url_safety.py" "$URL"; then
+  exit 2
+fi
 CHANNEL_KEY="$(printf '%s\n' "$RESOLVED" | sed -n 1p)"
 STORAGE_DIR="$(printf '%s\n' "$RESOLVED" | sed -n 2p)"
 CHANNEL_ID="$(printf '%s\n' "$RESOLVED" | sed -n 3p)"
@@ -86,11 +114,18 @@ OUT_DIR="$BASE_DIR/$STORAGE_DIR"
 LOG_DIR="$BASE_DIR/logs"
 mkdir -p "$OUT_DIR" "$LOG_DIR"
 
-exec 9>"$OUT_DIR/.record.lock"
-if ! flock -n 9; then
+# Open without truncating (>>): the lock's mtime marks the start of the
+# session that holds it, and cleanup.sh protects files newer than that.
+# A second, refused attempt must not move it.
+exec 9>>"$OUT_DIR/.record.lock"
+# -w 5: cleanup.sh probes this lock for an instant (shared, non-blocking)
+# to detect in-progress recordings across PID namespaces; wait briefly
+# instead of failing if that probe happens to coincide with our start.
+if ! flock -w 5 9; then
   echo "error: $CHANNEL_KEY is already recording" >&2
   exit 1
 fi
+touch -- "$OUT_DIR/.record.lock"  # session start (see above)
 
 STAMP="$(date +%Y-%m-%d_%H%M)"
 if [ -e "$OUT_DIR/${STAMP}_${CHANNEL_ID}.mkv" ] \
@@ -110,7 +145,7 @@ channel_status() {
     $RECORDER_STATUS_CMD "$CHANNEL_KEY" 2>/dev/null || echo unknown
     return
   fi
-  python3 - "$APP_DIR" "$CHANNEL_KEY" <<'PY' 2>/dev/null || echo unknown
+  python3 -I - "$APP_DIR" "$CHANNEL_KEY" <<'PY' 2>/dev/null || echo unknown
 import sys
 sys.path.insert(0, sys.argv[1])
 import providers

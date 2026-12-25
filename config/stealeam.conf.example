@@ -14,10 +14,27 @@ FORMAT=bestvideo[height<=720][vcodec^=avc1]+bestaudio[acodec^=mp4a]/bestvideo[he
 # is entered in the WebUI.  Empty means bare names are rejected.
 # Example: DEFAULT_PROVIDER=chaturbate
 DEFAULT_PROVIDER=
+# URLs of sites without a dedicated provider (the unverified "generic"
+# yt-dlp fallback) are refused by default.  Set to 1 only if you accept
+# that any https site yt-dlp supports can be recorded from the WebUI and
+# record.sh, at your own risk.  Only the exact value 1 enables it.
+ALLOW_GENERIC_URLS=0
 # Retention: delete recordings older than this many days, and delete
 # oldest-first while disk use exceeds MAX_DISK_PCT.  Favorites are exempt.
+# Files open by any process (being recorded or played) and files of a
+# recording session still in progress (.record.lock open or flocked) are
+# never deleted; if that cannot be determined, nothing is deleted.
 RETENTION_DAYS=30
 MAX_DISK_PCT=85
+# Disk-usage deletion safety limits.  Only files on the same filesystem
+# as BASE_DIR count; files modified within CLEANUP_RECENT_MIN minutes are
+# kept; at most CLEANUP_MAX_DELETE files are deleted per run (0 disables
+# disk-usage deletion, retention still applies).  If deleting every
+# eligible recording still could not get below MAX_DISK_PCT, nothing is
+# deleted (the disk is being filled by something else), and the run
+# stops if usage does not drop after 3 deletions in a row.
+CLEANUP_MAX_DELETE=50
+CLEANUP_RECENT_MIN=15
 # Tool locations (usually unchanged).
 YTDLP=/opt/stealeam/bin/yt-dlp
 FFMPEG=/usr/bin/ffmpeg
@@ -32,12 +49,29 @@ RECONNECT_MAX=30
 RECONNECT_DELAY=5
 
 # --- WebUI / watchlist ---------------------------------------------------
-# Bind address and port.  Default is loopback only.  Changing WEB_HOST to
-# a LAN/tailnet address exposes a plain-HTTP basic-auth UI: restrict the
-# source with a firewall, and never expose it directly to the internet
-# (use an HTTPS reverse proxy if you must reach it remotely).
+# Bind address and port.  Default is loopback only.  A non-loopback
+# WEB_HOST (a LAN/tailnet address, 0.0.0.0, ...) is REFUSED at startup
+# unless either TLS is configured (WEB_TLS_CERT + WEB_TLS_KEY) or you set
+# WEB_ALLOW_PLAINTEXT=1 to accept plain HTTP + basic auth explicitly.
+# Either way restrict the source with a firewall and never expose it
+# directly to the internet.
 WEB_HOST=127.0.0.1
 WEB_PORT=8787
+# HTTPS with Python's ssl module: PEM certificate (chain) and private key
+# readable by the service user, e.g. /etc/stealeam/tls/{cert,key}.pem
+# (key mode 640 root:stealeam).  Both must be set; TLS 1.2+ only.
+WEB_TLS_CERT=
+WEB_TLS_KEY=
+# Explicit opt-in to plain HTTP on a non-loopback WEB_HOST (only the
+# exact value 1).  Prefer TLS or an HTTPS reverse proxy on loopback.
+WEB_ALLOW_PLAINTEXT=0
+# Total time (seconds) a client gets to deliver a request (TLS handshake,
+# request line, headers, POST body), and the maximum number of
+# simultaneous WebUI connections (one thread each; extra connections are
+# closed).  Response bodies (playback streams) are not cut by the header
+# timeout.
+WEB_HEADER_TIMEOUT_SEC=30
+WEB_MAX_CONNECTIONS=32
 # Basic auth.  If WEB_PASSWORD is empty the WebUI refuses everything
 # (fail-closed); install.sh generates one when unset.
 WEB_USER=admin

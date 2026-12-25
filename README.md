@@ -27,10 +27,11 @@ small shell scripts, managed by systemd.
 - The tool does not bypass paywalls, members-only/private rooms, age or
   region restrictions, or DRM. Restricted rooms are detected as
   `restricted` and are not recorded.
-- **Do not expose the WebUI directly to the internet.** It is plain HTTP
-  with basic authentication. It binds `127.0.0.1` by default; if you
-  bind a LAN/tailnet address, restrict sources with a firewall, and use
-  an HTTPS reverse proxy for anything beyond that.
+- **Do not expose the WebUI directly to the internet.** It uses basic
+  authentication and binds `127.0.0.1` by default. A non-loopback bind
+  is refused at startup unless you configure TLS (`WEB_TLS_CERT` +
+  `WEB_TLS_KEY`) or explicitly accept plain HTTP with
+  `WEB_ALLOW_PLAINTEXT=1`. Either way, restrict sources with a firewall.
 
 ## Supported sites
 
@@ -44,7 +45,7 @@ cannot collide. Recordings are stored under
 | Chaturbate | ✅ | ✅ | **Verified** end to end |
 | YouTube Live | ✅ | ❌ | **Manual recording verified** 2026-12-24 (see below) |
 | Twitch | ⚠️ partially verified | ❌ (needs Twitch API credentials, not managed here) | See below |
-| Anything else yt-dlp supports | ⚠️ generic fallback | ❌ | Unverified |
+| Anything else yt-dlp supports | ⚠️ generic fallback, **off by default** (`ALLOW_GENERIC_URLS=1`) | ❌ | Unverified |
 
 Verification notes (yt-dlp 2026.12.12, 2026-12-24):
 
@@ -71,9 +72,12 @@ Verification notes (yt-dlp 2026.12.12, 2026-12-24):
   silently recorded Twitch source quality (1080p).
 
 For unverified sites: yt-dlp may support them, but this project has not
-tested them. They are accepted as generic URLs and you use them **at
+tested them. They are **refused by default** — in the WebUI, in the
+daemon, and in `record.sh`. Set `ALLOW_GENERIC_URLS=1` in the config (or
+environment) to accept them as generic URLs; you then use them **at
 your own risk** — recording, reconnect, and playback may or may not
-work. Notes:
+work. `record.sh --channel-key provider:channel <url>` also checks that
+the URL belongs to that provider. Notes:
 - Providers without a status source cannot be watchlist-polled; they are
   manual-record only, and auto-reconnect is a bounded retry rather than
   a live check.
@@ -104,7 +108,8 @@ work. Notes:
   filter / sort, favorites (exempt from auto-deletion), delete,
   download, resume playback position, disk usage
 - "Resume stopped recordings" button after maintenance/updates
-- Retention + disk-usage cleanup via systemd timer
+- Retention + disk-usage cleanup via systemd timer (with data-loss
+  guards; see "Cleanup" below)
 - Basic auth + CSRF token; refuses everything if no password is set
 
 ## Requirements
@@ -138,8 +143,20 @@ The installer:
 
 Then open `http://127.0.0.1:8787/` (user `admin`, generated password).
 To reach it from your LAN/tailnet, set `WEB_HOST` in the config to that
-interface's address, restart the service, and open the port in your
-firewall **restricted to your LAN source range**. See the warning above.
+interface's address and **either**:
+
+- enable HTTPS (recommended): set `WEB_TLS_CERT` and `WEB_TLS_KEY` to a
+  PEM certificate (chain) and key readable by the `stealeam` user (e.g.
+  `/etc/stealeam/tls/`, key mode 640 `root:stealeam`). TLS 1.2+ only,
+  Python's standard `ssl` module; then open `https://<host>:8787/`; or
+- accept plain HTTP + basic auth explicitly with `WEB_ALLOW_PLAINTEXT=1`.
+
+Without one of these, the service refuses to start (exit code 78, logged;
+systemd does not restart-loop on it). **Upgrading an existing install
+that already binds a non-loopback address?** Add one of the two settings
+before restarting, or the WebUI will not come up. Then restart the
+service and open the port in your firewall **restricted to your LAN
+source range**. See the warning above.
 
 Manual recording from SSH also works:
 
@@ -192,7 +209,20 @@ A separate `cleanup` service runs retention/disk-usage cleanup once at
 startup and then daily (`CLEANUP_INTERVAL_SEC` in `.env`; `0` disables
 it). Favorites are never deleted. Note the first run happens at first
 `up`, so retention applies immediately to anything already in the
-recordings volume.
+recordings volume. The cleanup container has its own PID namespace, so
+it cannot see which files the recorder container holds open (e.g. during
+playback). In-progress recordings are still protected: cleanup detects
+the recording session through the `flock` on the channel's
+`.record.lock` (file locks are visible across containers sharing the
+volume), plus the `CLEANUP_RECENT_MIN` "recently modified" rule. On
+Docker's default named volume, `df` reports the filesystem holding
+Docker's data (often the root filesystem); if that is full for reasons
+other than recordings, cleanup refuses to delete (see "Cleanup").
+
+TLS is not wired up inside the container: the entrypoint sets
+`WEB_ALLOW_PLAINTEXT=1` because the port is published on host loopback
+only. If you change the port mapping to a non-loopback address, put an
+HTTPS reverse proxy in front instead.
 
 Manual recording also works:
 `docker compose exec recorder /opt/stealeam/record.sh <https-stream-url>`
@@ -222,8 +252,37 @@ there. The config file is parsed as plain `KEY=VALUE` data and is never
 executed as shell code.
 
 Notable options: `BASE_DIR`, `FORMAT`, `DEFAULT_PROVIDER` (provider
-assumed for bare channel names; empty rejects them), `WEB_HOST`,
-`MAX_CONCURRENT`, `RETENTION_DAYS`, `MAX_DISK_PCT`, polling intervals.
+assumed for bare channel names; empty rejects them),
+`ALLOW_GENERIC_URLS` (default `0`), `WEB_HOST`, `WEB_TLS_CERT` /
+`WEB_TLS_KEY`, `WEB_ALLOW_PLAINTEXT`, `WEB_MAX_CONNECTIONS`,
+`MAX_CONCURRENT`, `RETENTION_DAYS`, `MAX_DISK_PCT`,
+`CLEANUP_MAX_DELETE`, `CLEANUP_RECENT_MIN`, polling intervals.
+
+### Cleanup
+
+`cleanup.sh` (daily systemd timer / Docker `cleanup` service):
+
+1. **Retention**: deletes recordings older than `RETENTION_DAYS`.
+2. **Disk usage**: while the filesystem holding `BASE_DIR` is above
+   `MAX_DISK_PCT`, deletes the oldest recordings first.
+
+Never deleted, in either step: favorites, files currently open by any
+process of the service user (being recorded or played back), and files
+of a recording session still in progress (the channel's `.record.lock`
+is open or `flock`ed). If cleanup cannot determine this (the process /
+lock scan fails, or `FAVORITES_FILE` exists but is unreadable), it
+deletes nothing and exits non-zero. The disk-usage step additionally:
+
+- only considers files on the **same filesystem** as `BASE_DIR`
+  (other mounts below it are skipped; deleting them would not help);
+- skips files modified within `CLEANUP_RECENT_MIN` minutes (default 15);
+- **refuses to delete anything** if even deleting every eligible
+  recording could not bring usage below `MAX_DISK_PCT` — then the disk is
+  being filled by something else (typically `BASE_DIR` on the root
+  filesystem). Put recordings on a dedicated filesystem;
+- deletes at most `CLEANUP_MAX_DELETE` files per run (default 50; `0`
+  disables disk-usage deletion, retention still runs);
+- stops if usage has not decreased after 3 deletions in a row.
 
 If a site requires authentication, you may place a Netscape-format
 `cookies.txt` (mode 600) at `/etc/stealeam/cookies.txt` yourself.
@@ -232,7 +291,33 @@ Treat it like a password; it is never needed for public streams.
 ## Security
 
 - WebUI: basic auth (fail-closed without a password) + CSRF token,
-  loopback bind by default, non-loopback binds log a warning.
+  loopback bind by default. A non-loopback bind requires TLS
+  (`WEB_TLS_CERT`/`WEB_TLS_KEY`) or an explicit `WEB_ALLOW_PLAINTEXT=1`,
+  otherwise the daemon refuses to start. Request headers must arrive
+  within `WEB_HEADER_TIMEOUT_SEC` (default 30 s; authenticated playback
+  streams are not cut by it), simultaneous connections are capped by
+  `WEB_MAX_CONNECTIONS` (default 32), and the systemd unit sets
+  `TasksMax=256`.
+- The WebUI password is removed from the daemon's `os.environ` right
+  after it is read and is never passed to `record.sh`, yt-dlp or ffmpeg;
+  `record.sh`, `cleanup.sh` and the Docker entrypoint's non-recorder
+  modes also drop it (e.g. for `docker compose exec recorder
+  /opt/stealeam/record.sh`). Note that `/proc/<pid>/environ` of the
+  daemon itself still shows its initial environment to same-user
+  processes, so in Docker keep treating the recorder container's user as
+  trusted.
+- Request receipt (request line, headers, POST body, TLS handshake) has a
+  total deadline of `WEB_HEADER_TIMEOUT_SEC`, so a client trickling bytes
+  cannot hold a connection slot. Response bodies are not subject to it;
+  a playback stream whose client stops reading for more than 10 minutes
+  is closed (the browser re-requests on resume).
+- Unsupported-site (generic) URLs are refused unless
+  `ALLOW_GENERIC_URLS=1`.
+- Recording processes are only discovered (listed, counted, stoppable)
+  if they run as the daemon's own user.
+- Shell scripts run Python in isolated mode (`python3 -I`), so
+  `PYTHON*` environment variables, user site-packages and the current
+  directory cannot inject code.
 - URL boundary: user-supplied URLs must be https, carry no credentials,
   use port 443, not be playlists, and resolve only to public unicast
   addresses (private/loopback/link-local/reserved are rejected). This
@@ -244,7 +329,8 @@ Treat it like a password; it is never needed for public streams.
 - Config is data, not code; shell scripts load it through an allowlisted
   parser (`scripts/conf.sh`).
 - Deletion/conversion refuse dangerous `BASE_DIR` values, skip files
-  being recorded, and never delete favorites.
+  being recorded, and never delete favorites (see "Cleanup" for the
+  disk-usage guards).
 - The systemd units run as a dedicated user with sandboxing
   (`ProtectSystem=strict`, `NoNewPrivileges`, …).
 

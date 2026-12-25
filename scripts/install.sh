@@ -76,7 +76,8 @@ for kv in "WEB_HOST=127.0.0.1" "WEB_PORT=8787" "WEB_USER=admin" "WEB_PASSWORD=" 
           "PROGRESS_FILE=/var/lib/stealeam/playback-progress.json" \
           "STOPPED_RECORDINGS_FILE=/var/lib/stealeam/stopped-recordings.json" \
           "STOPPED_BOOTSTRAP_WINDOW_SEC=1200" \
-          "LIVE_TAIL_BYTES=12582912" "LIVE_MAX_STREAMS=4"; do
+          "LIVE_TAIL_BYTES=12582912" "LIVE_MAX_STREAMS=4" \
+          "ALLOW_GENERIC_URLS=0"; do
   key="${kv%%=*}"
   grep -q "^${key}=" /etc/stealeam/stealeam.conf || echo "$kv" >> /etc/stealeam/stealeam.conf
 done
@@ -136,6 +137,23 @@ systemctl enable stealeam.service
 echo "旧形式の録画ファイルを faststart MP4 へ変換中..."
 runuser -u "$REC_USER" -- /opt/stealeam/convert-legacy.sh \
   || echo "警告: 一部の変換に失敗。後で sudo -u $REC_USER /opt/stealeam/convert-legacy.sh を再実行してください"
+# 既存設定が非ループバックの平文待ち受けなら、新しい recorderd は起動を
+# 拒否する（TLS か WEB_ALLOW_PLAINTEXT=1 の明示が必要）。先に知らせる。
+conf_val() {
+  { grep "^$1=" /etc/stealeam/stealeam.conf || true; } | tail -1 | cut -d= -f2- | tr -d "\"'"
+}
+# WEB_HOST は上の追記処理で必ず存在する。空（全インターフェース）も非ループバック扱い。
+WEB_HOST_VAL="$(conf_val WEB_HOST)"
+case "$WEB_HOST_VAL" in
+  127.*|::1|localhost) ;;
+  *)
+    if [ -z "$(conf_val WEB_TLS_CERT)" ] && [ "$(conf_val WEB_ALLOW_PLAINTEXT)" != "1" ]; then
+      echo "警告: WEB_HOST=$WEB_HOST_VAL（ループバック以外）で TLS 未設定のため、" >&2
+      echo "      recorderd は起動を拒否する。WEB_TLS_CERT/WEB_TLS_KEY を設定するか、" >&2
+      echo "      平文HTTPを承知の上で WEB_ALLOW_PLAINTEXT=1 を設定すること。" >&2
+    fi
+    ;;
+esac
 # 再実行時に新しい recorderd.py を読み込ませるため restart する
 systemctl restart stealeam.service
 
@@ -154,5 +172,6 @@ if [ -n "${GEN_PASS:-}" ]; then
   echo "           ※この表示を控えること。設定ファイルにも保存済み（権限640）"
 fi
 echo "  WebUIは既定で127.0.0.1のみ。LAN/tailnetから使う場合はWEB_HOSTを変更し、"
-echo "  firewalldで送信元を絞ること。インターネットへ直接公開しないこと"
-echo "  （平文HTTP＋ベーシック認証。外部公開はHTTPSリバースプロキシ経由で）。"
+echo "  WEB_TLS_CERT/WEB_TLS_KEY で HTTPS にするか（推奨）、平文を承知で"
+echo "  WEB_ALLOW_PLAINTEXT=1 を明示すること（どちらも無いと起動を拒否する）。"
+echo "  firewalldで送信元を絞り、インターネットへ直接公開しないこと。"

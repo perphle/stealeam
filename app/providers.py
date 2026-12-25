@@ -11,7 +11,9 @@ watchlist) by the project.  YouTube Live manual recording was verified
 on 2026-12-24 (NASA ISS stream, H.264+AAC, faststart MP4 remux);
 Twitch manual recording is only partially verified (see README).  Any
 other https URL falls through to the generic provider, unverified and
-used at the operator's own risk.
+used at the operator's own risk.  The generic fallback is disabled by
+default (ALLOW_GENERIC_URLS=0): callers must pass allow_generic=True,
+which they only do when the operator explicitly set ALLOW_GENERIC_URLS=1.
 Status polling is only implemented where a provider exposes a documented
 or publicly reachable status endpoint we have verified; other providers
 report ``unknown`` and are manual-record only.
@@ -279,27 +281,49 @@ PROVIDERS = {p.id: p for p in (ChaturbateProvider(), TwitchProvider(),
 _PARSE_ORDER = ("chaturbate", "twitch", "youtube", "generic")
 
 
-def parse_channel_input(text, default_provider=""):
+GENERIC_PROVIDER_ID = "generic"
+
+
+def generic_allowed(value):
+    """Interpret an ALLOW_GENERIC_URLS setting.  Only an explicit "1"
+    enables the generic fallback; anything else (unset, empty, "0",
+    "yes", ...) keeps it disabled (fail-closed)."""
+    return str(value or "").strip() == "1"
+
+
+def is_generic_key(key):
+    return isinstance(key, str) and key.startswith(GENERIC_PROVIDER_ID + ":")
+
+
+def parse_channel_input(text, default_provider="", allow_generic=False):
     """Resolve user input to a Channel.
 
     Accepted forms:
-      - a full https URL (provider detected, generic as fallback)
-      - ``provider:channel`` (stored key form)
+      - a full https URL (provider detected; generic fallback only when
+        allow_generic is True)
+      - ``provider:channel`` (stored key form; ``generic:...`` keys only
+        when allow_generic is True)
       - a bare channel name, only when default_provider is configured
-    Returns None when the input cannot be identified.
+    Returns None when the input cannot be identified or is not allowed.
     """
     text = (text or "").strip()
     if not text:
         return None
     if text.startswith("https://"):
         for provider_id in _PARSE_ORDER:
+            if provider_id == GENERIC_PROVIDER_ID and not allow_generic:
+                continue
             channel = PROVIDERS[provider_id].parse_url(text)
             if channel is not None:
                 return channel
         return None
     channel = channel_from_key(text)
     if channel is not None and channel.provider_id in PROVIDERS:
+        if channel.provider_id == GENERIC_PROVIDER_ID and not allow_generic:
+            return None
         return channel
+    if default_provider == GENERIC_PROVIDER_ID and not allow_generic:
+        return None
     if default_provider in PROVIDERS and CHANNEL_ID_RE.match(text) \
             and ".." not in text:
         provider = PROVIDERS[default_provider]

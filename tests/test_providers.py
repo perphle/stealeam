@@ -33,13 +33,37 @@ class TestProviders(unittest.TestCase):
         self.assertEqual(h.key, "youtube:handle-someone")
 
     def test_generic_fallback_is_stable_and_unique(self):
-        a = providers.parse_channel_input("https://example.com/live/room1")
-        b = providers.parse_channel_input("https://example.com/live/room2")
-        a2 = providers.parse_channel_input("https://example.com/live/room1")
+        parse = lambda u: providers.parse_channel_input(u, allow_generic=True)
+        a = parse("https://example.com/live/room1")
+        b = parse("https://example.com/live/room2")
+        a2 = parse("https://example.com/live/room1")
         self.assertTrue(a.key.startswith("generic:"))
         self.assertEqual(a.key, a2.key)
         self.assertNotEqual(a.key, b.key)
         self.assertFalse(providers.supports_polling(a.key))
+
+    def test_generic_refused_by_default(self):
+        url = "https://example.com/live/room1"
+        self.assertIsNone(providers.parse_channel_input(url))
+        key = providers.parse_channel_input(url, allow_generic=True).key
+        # Stored generic keys and DEFAULT_PROVIDER=generic are gated too.
+        self.assertIsNone(providers.parse_channel_input(key))
+        self.assertIsNone(providers.parse_channel_input(
+            "room1", default_provider="generic"))
+        # Known providers are unaffected.
+        self.assertEqual(
+            providers.parse_channel_input("https://chaturbate.com/alice/").key,
+            "chaturbate:alice")
+        # A YouTube URL that the YouTube provider cannot parse would only
+        # have matched the generic fallback.
+        self.assertIsNone(providers.parse_channel_input(
+            "https://www.youtube.com/channel/UCabc"))
+
+    def test_generic_allowed_only_on_exact_1(self):
+        self.assertTrue(providers.generic_allowed("1"))
+        self.assertTrue(providers.generic_allowed(" 1 "))
+        for value in ("", "0", None, "yes", "true", "on", "01"):
+            self.assertFalse(providers.generic_allowed(value), value)
 
     def test_bare_name_needs_default_provider(self):
         self.assertIsNone(providers.parse_channel_input("alice"))

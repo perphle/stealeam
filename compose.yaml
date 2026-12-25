@@ -9,7 +9,9 @@
 # published on the host loopback interface only (127.0.0.1) below.
 # Inside the container it binds 0.0.0.0, which Docker port publishing
 # requires; that does not expose it beyond what the host-side mapping
-# allows.  Do NOT change the mapping to 0.0.0.0 / a LAN address and do
+# allows.  (recorderd normally refuses a non-loopback plain-HTTP bind;
+# the entrypoint sets WEB_ALLOW_PLAINTEXT=1 for the container on the
+# strength of this loopback-only mapping.)  Do NOT change the mapping to 0.0.0.0 / a LAN address and do
 # NOT expose it directly to the internet.  For LAN/tailnet access use a
 # firewall-restricted bind or, preferably, an HTTPS reverse proxy.
 #
@@ -59,6 +61,8 @@ services:
       # Optional knobs: leave unset in .env to use the config file /
       # defaults.  Empty values are ignored by the entrypoint.
       DEFAULT_PROVIDER: "${DEFAULT_PROVIDER:-}"
+      # Unverified-site (generic) URLs are refused unless this is 1.
+      ALLOW_GENERIC_URLS: "${ALLOW_GENERIC_URLS:-}"
       FORMAT: "${FORMAT:-}"
       RETENTION_DAYS: "${RETENTION_DAYS:-}"
       MAX_DISK_PCT: "${MAX_DISK_PCT:-}"
@@ -92,7 +96,7 @@ services:
       - no-new-privileges:true
     pids_limit: 512
     healthcheck:
-      test: ["CMD", "python3", "/opt/stealeam/healthcheck.py"]
+      test: ["CMD", "python3", "-I", "/opt/stealeam/healthcheck.py"]
       interval: 30s
       timeout: 5s
       start_period: 15s
@@ -127,6 +131,8 @@ services:
       CLEANUP_INTERVAL_SEC: "${CLEANUP_INTERVAL_SEC:-86400}"
       RETENTION_DAYS: "${RETENTION_DAYS:-}"
       MAX_DISK_PCT: "${MAX_DISK_PCT:-}"
+      CLEANUP_MAX_DELETE: "${CLEANUP_MAX_DELETE:-}"
+      CLEANUP_RECENT_MIN: "${CLEANUP_RECENT_MIN:-}"
     volumes:
       - recordings:/srv/recordings
       - state:/var/lib/stealeam:ro

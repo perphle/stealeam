@@ -7,7 +7,10 @@
 # status source are polled for auto-record; other providers and generic
 # yt-dlp URLs are manual-record only and unverified (see README).
 # The WebUI requires basic auth and refuses everything when WEB_PASSWORD
-# is unset (fail-closed).  It binds 127.0.0.1 by default.
+# is unset (fail-closed).  It binds 127.0.0.1 by default; a non-loopback
+# bind requires TLS (WEB_TLS_CERT/WEB_TLS_KEY) or an explicit
+# WEB_ALLOW_PLAINTEXT=1.  Generic (unverified-site) URLs are refused
+# unless ALLOW_GENERIC_URLS=1.
 import base64
 import hashlib
 import hmac
@@ -16,8 +19,11 @@ import json
 import os
 import re
 import secrets
+import ipaddress
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -101,6 +107,31 @@ WEB_HOST = cfg("WEB_HOST", "127.0.0.1")
 WEB_PORT = int(cfg("WEB_PORT", "8787"))
 WEB_USER = cfg("WEB_USER", "admin")
 WEB_PASSWORD = cfg("WEB_PASSWORD", "")
+# The password must not leak to children (record.sh, yt-dlp, ffmpeg) or
+# be readable later via /proc/<pid>/environ of anything we spawn.  Keep
+# it only in this module variable.
+os.environ.pop("WEB_PASSWORD", None)
+# TLS for the WebUI (stdlib ssl).  Both must be set to enable HTTPS.
+WEB_TLS_CERT = cfg("WEB_TLS_CERT", "")
+WEB_TLS_KEY = cfg("WEB_TLS_KEY", "")
+# A non-loopback WEB_HOST without TLS is refused unless the operator
+# explicitly accepts plain HTTP (e.g. behind an HTTPS reverse proxy on
+# the same host, or the Docker container whose port is published on the
+# host loopback only).
+WEB_ALLOW_PLAINTEXT = cfg("WEB_ALLOW_PLAINTEXT", "0").strip() == "1"
+# Per-socket-operation timeout while receiving the request line/headers
+# (and the small POST body).  Streaming responses (/media, /live, ...)
+# lift it after authentication so long pauses do not cut playback.
+WEB_HEADER_TIMEOUT = max(5, min(300, int(cfg("WEB_HEADER_TIMEOUT_SEC", "30"))))
+# Per-write timeout while streaming a body to an authenticated client.
+# Long enough for a paused <video> (the browser stops reading), short
+# enough that a vanished client eventually frees its thread.
+WEB_STREAM_TIMEOUT = 600
+# Concurrent connections (one thread each).  Extra connections are
+# closed immediately instead of spawning unbounded threads.
+WEB_MAX_CONNECTIONS = max(4, min(256, int(cfg("WEB_MAX_CONNECTIONS", "32"))))
+# Generic (unverified, any https site) URLs are refused unless enabled.
+ALLOW_GENERIC_URLS = providers.generic_allowed(cfg("ALLOW_GENERIC_URLS", "0"))
 POLL_INTERVAL = int(cfg("POLL_INTERVAL_SEC", "180"))
 # 配信終了直後の高速ポーリング。終了を検知してから POLL_FAST_WINDOW_SEC の間、
 # その配信者だけ POLL_FAST_INTERVAL_SEC ごとに確認する（すぐ再開する配信対策）。
@@ -140,8 +171,18 @@ CSRF_TOKEN = secrets.token_urlsafe(24)
 
 
 def channel_from_input(text):
-    """Resolve URL / provider:channel / (configured) bare name to a Channel."""
-    return providers.parse_channel_input(text, DEFAULT_PROVIDER)
+    """Resolve URL / provider:channel / (configured) bare name to a Channel.
+    Generic URLs only when ALLOW_GENERIC_URLS=1."""
+    return providers.parse_channel_input(text, DEFAULT_PROVIDER,
+                                         allow_generic=ALLOW_GENERIC_URLS)
+
+
+def child_env():
+    """Environment for spawned recorders: ours minus secrets."""
+    env = dict(os.environ)
+    env.pop("WEB_PASSWORD", None)
+    env["RECORDER_CONF"] = CONF_PATH
+    return env
 
 
 def streamer_from_input(text):
@@ -192,9 +233,27 @@ def _boot_time(proc_root="/proc"):
     return None
 
 
-def scan_record_processes(proc_root="/proc"):
+def _proc_real_uid(base):
+    """/proc/<pid>/status の実UID。読めなければ None。"""
+    try:
+        with open(os.path.join(base, "status"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("Uid:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def scan_record_processes(proc_root="/proc", uid=None):
     """record.sh プロセスを /proc から列挙する。
+    自分と同じ実UID（既定 os.getuid()）のプロセスだけを対象にする。
+    別ユーザーが record.sh という名前のプロセスを立てても、録画中一覧・
+    同時録画数・停止操作（killpg）の対象に混ざらないようにするため。
+    UID が読めないプロセスも除外する（fail-closed）。
     戻り値: [{pid, pgid, uid, streamer, url, started}]"""
+    if uid is None:
+        uid = os.getuid()
     results = []
     btime = _boot_time(proc_root)
     try:
@@ -212,6 +271,9 @@ def scan_record_processes(proc_root="/proc"):
         if pid == os.getpid():
             continue
         base = os.path.join(proc_root, entry)
+        proc_uid = _proc_real_uid(base)
+        if proc_uid is None or proc_uid != uid:
+            continue
         try:
             with open(os.path.join(base, "cmdline"), "rb") as f:
                 raw = f.read()
@@ -226,8 +288,12 @@ def scan_record_processes(proc_root="/proc"):
         for i, a in enumerate(args[:-1]):
             if a == "--channel-key":
                 streamer = args[i + 1] if STREAMER_RE.match(args[i + 1]) else None
-        if not streamer:
-            streamer = streamer_from_input(url) if url else None
+        if not streamer and url:
+            # 検出（数え上げ）目的なので generic も識別する。録画の許可判断
+            # は start_recording / record.sh 側で行う。
+            channel = providers.parse_channel_input(
+                url, DEFAULT_PROVIDER, allow_generic=True)
+            streamer = channel.key if channel else None
         if not streamer:
             continue
         started = None
@@ -242,17 +308,8 @@ def scan_record_processes(proc_root="/proc"):
                 started = btime + int(rest[19]) / clk_tck
         except (OSError, ValueError, IndexError):
             pass
-        uid = None
-        try:
-            with open(os.path.join(base, "status"), encoding="utf-8") as f:
-                for line in f:
-                    if line.startswith("Uid:"):
-                        uid = int(line.split()[1])
-                        break
-        except (OSError, ValueError, IndexError):
-            pass
         results.append({
-            "pid": pid, "pgid": pgid, "uid": uid,
+            "pid": pid, "pgid": pgid, "uid": proc_uid,
             "streamer": streamer, "url": url, "started": started,
         })
     return results
@@ -1377,6 +1434,20 @@ class Manager:
     # --- 録画開始・停止 -----------------------------------------------------
     def start_recording(self, streamer, source, url=None):
         """戻り値: (成功したか, メッセージ)"""
+        if providers.is_generic_key(streamer) and not ALLOW_GENERIC_URLS:
+            # 停止記録からの再開や待機リストに残った generic も含めて拒否
+            return False, ("%s は未検証の汎用URL。ALLOW_GENERIC_URLS=1 を"
+                           "設定しない限り録画しない" % streamer)
+        if url:
+            # 直接URLを渡された場合、そのURL自体も同じ許可判断を通す
+            # （既知プロバイダの鍵と任意サイトのURLの組み合わせを防ぐ）
+            url_channel = providers.parse_channel_input(
+                url, "", allow_generic=ALLOW_GENERIC_URLS)
+            key_channel = channel_from_key(streamer)
+            if url_channel is None or key_channel is None \
+                    or url_channel.provider_id != key_channel.provider_id:
+                return False, ("URLが %s のプロバイダと一致しないか、"
+                               "許可されていない" % streamer)
         with self.lock:
             if streamer in self.active:
                 return False, "%s は既に録画中" % streamer
@@ -1399,8 +1470,7 @@ class Manager:
             os.makedirs(log_dir, exist_ok=True)
             log_path = os.path.join(
                 log_dir, "daemon-%s-%s.log" % (storage_dir_for(streamer), time.strftime("%Y%m%d_%H%M%S")))
-            env = dict(os.environ)
-            env["RECORDER_CONF"] = CONF_PATH
+            env = child_env()
             try:
                 with open(log_path, "ab") as log_f:
                     proc = subprocess.Popen(
@@ -2472,9 +2542,14 @@ setTimeout(function(){
             ("追っかけ再生",
              "同時%d本まで・末尾から約%s遡って開始"
              % (LIVE_MAX_STREAMS, fmt_size(LIVE_TAIL_BYTES))),
-            ("WebUI待ち受け", "%s:%d" % (WEB_HOST, WEB_PORT)),
+            ("WebUI待ち受け", "%s://%s:%d" % (
+                "https" if (WEB_TLS_CERT and WEB_TLS_KEY) else "http",
+                WEB_HOST, WEB_PORT)),
             ("既定プロバイダ（DEFAULT_PROVIDER）",
              DEFAULT_PROVIDER or "未設定（provider:channel 形式かURLが必要）"),
+            ("未検証サイトの汎用URL（ALLOW_GENERIC_URLS）",
+             "許可（未検証・自己責任）" if ALLOW_GENERIC_URLS
+             else "拒否（既定。対応プロバイダのURLのみ録画する）"),
             ("録画済み配信者の自動追加",
              "%s（切り替えは待機リストタブ）"
              % ("ON" if snap["auto_watch_enabled"] else "OFF")),
@@ -2558,9 +2633,85 @@ document.querySelectorAll('video[data-relpath]').forEach(function(v){
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "recorderd/1.0"
+    # Per-recv socket timeout AND total receive deadline (see
+    # handle_one_request) for each request.  Replaced by the long
+    # WEB_STREAM_TIMEOUT once the request has been fully received.
+    timeout = WEB_HEADER_TIMEOUT
+
+    # Set by the server's deadline watchdog when the request line/headers
+    # (or the POST body) did not arrive within the header timeout.
+    deadline_expired = False
 
     def log_message(self, fmt, *args):
         log("http %s %s" % (self.address_string(), fmt % args))
+
+    # --- receive-phase deadline -------------------------------------------
+    # The socket timeout alone is per recv() call, so a client trickling one
+    # byte every few seconds would never hit it.  The server's watchdog
+    # enforces a TOTAL deadline for receiving each request (request line,
+    # headers, POST body).  It is disarmed as soon as the request has been
+    # received, so response bodies (/media Range playback, /live chase
+    # playback, large pages) are never cut by it; those only have the long
+    # per-write WEB_STREAM_TIMEOUT.
+    def handle_one_request(self):
+        try:
+            self.connection.settimeout(self.timeout)
+        except OSError:
+            pass
+        arm = getattr(self.server, "arm_deadline", None)
+        if arm is not None:
+            arm(self.connection, self.timeout, self)
+        try:
+            super().handle_one_request()
+        finally:
+            self._disarm_deadline()
+            if self.deadline_expired:
+                self.close_connection = True
+
+    def _disarm_deadline(self):
+        disarm = getattr(self.server, "disarm_deadline", None)
+        if disarm is not None:
+            disarm(self.connection)
+
+    def _request_received(self):
+        """リクエスト受信完了。受信期限を外し、応答送信用の長い
+        タイムアウトへ切り替える。期限切れ後なら False。"""
+        self._disarm_deadline()
+        if self.deadline_expired:
+            self.close_connection = True
+            return False
+        self._begin_stream()
+        return True
+
+    def parse_request(self):
+        ok = super().parse_request()
+        if not ok:
+            return False
+        if self.deadline_expired:
+            # ヘッダー途中で期限切れ（watchdog が shutdown した）。部分的な
+            # ヘッダーで処理しない。
+            self.close_connection = True
+            return False
+        if self.command != "POST":
+            # GET/HEAD などは本文を読まないので、ここで受信完了
+            return self._request_received()
+        return True
+
+    def _begin_stream(self):
+        """応答を送る前に、受信用の短いタイムアウトを送信用の長いもの
+        （再生の一時停止に耐える）へ切り替える。リクエスト受信完了後に呼ぶ
+        （未認証の応答は 401/503 の短いものだけ）。"""
+        try:
+            self.connection.settimeout(WEB_STREAM_TIMEOUT)
+        except OSError:
+            pass
+
+    def _end_stream(self):
+        """短い受信用タイムアウトへ戻す（HTTP/1.0 なので通常は直後に切断）。"""
+        try:
+            self.connection.settimeout(self.timeout)
+        except OSError:
+            pass
 
     def check_auth(self):
         if not WEB_PASSWORD:
@@ -2618,6 +2769,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if head_only or length == 0:
             return
+        self._begin_stream()
         try:
             with open(path, "rb") as f:
                 f.seek(start)
@@ -2628,8 +2780,10 @@ class Handler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            self.close_connection = True
+        finally:
+            self._end_stream()
 
     def _send_live(self, streamer, from_start=False, head_only=False):
         """録画中ファイルの追っかけ再生ストリーム（断片化MP4）。
@@ -2680,6 +2834,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Connection", "close")
             self.end_headers()
+            self._begin_stream()
             log("live stream start: %s from_start=%s" % (streamer, from_start))
             while True:
                 chunk = proc.stdout.read(64 * 1024)
@@ -2687,7 +2842,8 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            # 視聴者の切断、または WEB_STREAM_TIMEOUT を超えて読まれなかった
             pass
         except Exception as e:
             log("live stream error: %s: %s" % (streamer, e))
@@ -2785,13 +2941,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if not self.check_auth():
+            self.close_connection = True  # 本文を読まずに返したので切る
             return
-        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            # 負値だと rfile.read(-1) が EOF まで読み続ける
+            self.close_connection = True
+            self.send_response(400)
+            self.end_headers()
+            return
         if length > 8192:
+            self.close_connection = True
             self.send_response(413)
             self.end_headers()
             return
-        raw = self.rfile.read(length).decode("utf-8", "replace")
+        body = self.rfile.read(length)
+        if len(body) < length or not self._request_received():
+            # 本文が期限内に届かなかった（または切断）。処理しない。
+            self.close_connection = True
+            return
+        raw = body.decode("utf-8", "replace")
         form = urllib.parse.parse_qs(raw)
         if not hmac.compare_digest(form.get("csrf", [""])[0], CSRF_TOKEN):
             self.send_response(403)
@@ -2824,7 +2996,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/start":
             text = form.get("url", [""])[0]
             streamer = streamer_from_input(text)
-            if not streamer:
+            if not streamer and not ALLOW_GENERIC_URLS \
+                    and providers.parse_channel_input(
+                        text, DEFAULT_PROVIDER, allow_generic=True):
+                msg = ("対応プロバイダ以外のURLは既定で録画しない"
+                       "（未検証サイトを使うなら設定で ALLOW_GENERIC_URLS=1）")
+            elif not streamer:
                 msg = "URLまたは配信者名を読み取れない"
             else:
                 # URLが直接貼られた場合はそのURLを、名前だけなら標準URLを使う
@@ -2910,7 +3087,182 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
 
+class LimitedHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer with a hard cap on concurrent connections and
+    optional TLS.  Over the cap a new connection is closed immediately
+    instead of spawning another thread.  The TLS handshake runs in the
+    per-connection thread under the header timeout, so a slow or silent
+    client cannot stall the accept loop.
+
+    A single watchdog thread enforces total receive deadlines (TLS
+    handshake, request line + headers, POST body): when one expires the
+    socket is shut down, which makes the blocked recv() return EOF.  The
+    per-recv socket timeout alone would let a client that trickles bytes
+    hold a connection slot indefinitely (slowloris)."""
+    daemon_threads = True
+    deadline_poll = 0.25
+
+    def __init__(self, server_address, handler_class, max_connections=32,
+                 ssl_context=None, handshake_timeout=30):
+        self._conn_sem = threading.BoundedSemaphore(max(1, max_connections))
+        self.ssl_context = ssl_context
+        self.handshake_timeout = handshake_timeout
+        self._last_reject_log = 0.0
+        self._deadlines = {}
+        self._deadline_lock = threading.Lock()
+        self._deadline_stop = threading.Event()
+        super().__init__(server_address, handler_class)
+        threading.Thread(target=self._deadline_loop, daemon=True,
+                         name="http-deadline").start()
+
+    # --- receive deadlines --------------------------------------------------
+    def arm_deadline(self, sock, seconds, handler=None):
+        with self._deadline_lock:
+            self._deadlines[id(sock)] = (time.monotonic() + seconds,
+                                         sock, handler)
+
+    def disarm_deadline(self, sock):
+        with self._deadline_lock:
+            self._deadlines.pop(id(sock), None)
+
+    def expire_deadlines(self, now=None):
+        """期限切れの接続を shutdown する。戻り値: 切った数。"""
+        now = time.monotonic() if now is None else now
+        expired = []
+        with self._deadline_lock:
+            for key, (deadline, sock, handler) in list(self._deadlines.items()):
+                if deadline <= now:
+                    expired.append(sock)
+                    del self._deadlines[key]
+                    # Under the lock: a handler that disarms afterwards
+                    # is guaranteed to see the flag and not respond.
+                    if handler is not None:
+                        handler.deadline_expired = True
+        for sock in expired:
+            try:
+                # socket.socket.shutdown directly: for an SSLSocket this
+                # shuts the underlying fd without touching the SSL object
+                # another thread is using.
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return len(expired)
+
+    def _deadline_loop(self):
+        while not self._deadline_stop.wait(self.deadline_poll):
+            try:
+                self.expire_deadlines()
+            except Exception as e:  # never let the watchdog die
+                log("http deadline watchdog error: %s" % e)
+
+    def server_close(self):
+        self._deadline_stop.set()
+        super().server_close()
+
+    def handle_error(self, request, client_address):
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (socket.timeout, ConnectionError, ssl.SSLError)):
+            # 切断・タイムアウトは日常的に起きる。トレースバックは出さない。
+            log("http connection from %s ended: %s"
+                % (client_address[0], exc.__class__.__name__))
+            return
+        super().handle_error(request, client_address)
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(blocking=False):
+            now = time.time()
+            if now - self._last_reject_log >= 10:
+                self._last_reject_log = now
+                log("http connection limit reached; rejecting %s"
+                    % (client_address[0],))
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            # スレッドを起動できなかった（TasksMax 等）。枠を返す。
+            # ソケットは BaseServer 側の例外処理が閉じる。
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            if self.ssl_context is not None:
+                try:
+                    request.settimeout(self.handshake_timeout)
+                    request = self.ssl_context.wrap_socket(
+                        request, server_side=True,
+                        do_handshake_on_connect=False)
+                    # Total deadline for the handshake (a ClientHello
+                    # trickled byte by byte would dodge the per-recv
+                    # timeout).
+                    self.arm_deadline(request, self.handshake_timeout)
+                    try:
+                        request.do_handshake()
+                    finally:
+                        self.disarm_deadline(request)
+                except (ssl.SSLError, OSError) as e:
+                    log("tls handshake failed from %s: %s"
+                        % (client_address[0], e.__class__.__name__))
+                    self.shutdown_request(request)
+                    return
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
+def is_loopback_host(host):
+    host = (host or "").strip()
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def check_bind_policy(host, tls_cert, tls_key, allow_plaintext):
+    """WebUI の待ち受け方針。戻り値: (TLSを使うか, 拒否理由 or None)。
+    ループバック以外（"" や 0.0.0.0 を含む）を平文で待ち受けるには、
+    TLS 設定か WEB_ALLOW_PLAINTEXT=1 の明示が要る。"""
+    if bool(tls_cert) != bool(tls_key):
+        return False, ("WEB_TLS_CERT と WEB_TLS_KEY は両方設定すること"
+                       "（片方だけでは起動しない）")
+    if tls_cert:
+        return True, None
+    if is_loopback_host(host) or allow_plaintext:
+        return False, None
+    return False, ("WEB_HOST=%s はループバック以外だが TLS が未設定。"
+                   "WEB_TLS_CERT/WEB_TLS_KEY を設定するか、平文HTTPを承知の上で"
+                   "WEB_ALLOW_PLAINTEXT=1 を明示すること（起動を拒否）"
+                   % (host or "(all interfaces)"))
+
+
+def make_tls_context(cert, key):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+EXIT_CONFIG = 78  # EX_CONFIG; systemd unit does not restart-loop on it
+
+
 def main():
+    use_tls, refusal = check_bind_policy(
+        WEB_HOST, WEB_TLS_CERT, WEB_TLS_KEY, WEB_ALLOW_PLAINTEXT)
+    if refusal:
+        log("ERROR: " + refusal)
+        return EXIT_CONFIG
+    ssl_context = None
+    if use_tls:
+        try:
+            ssl_context = make_tls_context(WEB_TLS_CERT, WEB_TLS_KEY)
+        except (OSError, ssl.SSLError, ValueError) as e:
+            # パスは出すが、鍵の中身や例外の詳細文字列は出さない
+            log("ERROR: TLS 証明書/鍵を読み込めない（WEB_TLS_CERT=%s）: %s"
+                % (WEB_TLS_CERT, e.__class__.__name__))
+            return EXIT_CONFIG
     os.makedirs(STATE_DIR, exist_ok=True)
     try:
         os.makedirs(THUMB_DIR, exist_ok=True)
@@ -2919,23 +3271,29 @@ def main():
     if not WEB_PASSWORD:
         log("WARNING: WEB_PASSWORD が未設定。WebUIは503で拒否する（fail-closed）。"
             "recorder.conf に WEB_PASSWORD を設定すること")
-    server = ThreadingHTTPServer((WEB_HOST, WEB_PORT), Handler)
+    server = LimitedHTTPServer(
+        (WEB_HOST, WEB_PORT), Handler,
+        max_connections=WEB_MAX_CONNECTIONS, ssl_context=ssl_context,
+        handshake_timeout=WEB_HEADER_TIMEOUT)
     poll_thread = threading.Thread(target=MANAGER.poll_loop, args=(STOP_EVENT,),
                                    daemon=True)
     poll_thread.start()
     # 旧形式（.ts.mp4 等）を faststart MP4 へ自動変換する（再生くるくる対策）
     threading.Thread(target=MANAGER.convert_legacy_loop, args=(STOP_EVENT,),
                      daemon=True).start()
-    if WEB_HOST not in ("127.0.0.1", "::1", "localhost"):
-        log("WARNING: WEB_HOST=%s はループバック以外。WebUIは平文HTTP＋"
-            "ベーシック認証なので、インターネットへ直接公開しないこと。"
-            "LAN/tailnet内か、HTTPSリバースプロキシの背後でのみ使うこと"
-            % WEB_HOST)
-    log("recorderd start: web http://%s:%d/ poll=%ds fast=%ds/%ds "
-        "max_concurrent=%d watch=%d auto_watch=%s"
-        % (WEB_HOST, WEB_PORT, POLL_INTERVAL, POLL_FAST_INTERVAL,
+    if not use_tls and not is_loopback_host(WEB_HOST):
+        log("WARNING: WEB_HOST=%s はループバック以外で、WEB_ALLOW_PLAINTEXT=1 "
+            "により平文HTTP＋ベーシック認証で待ち受ける。インターネットへ直接"
+            "公開しないこと。LAN/tailnet内か、HTTPSリバースプロキシの背後"
+            "でのみ使うこと" % WEB_HOST)
+    log("recorderd start: web %s://%s:%d/ poll=%ds fast=%ds/%ds "
+        "max_concurrent=%d watch=%d auto_watch=%s generic_urls=%s "
+        "max_connections=%d"
+        % ("https" if use_tls else "http", WEB_HOST, WEB_PORT,
+           POLL_INTERVAL, POLL_FAST_INTERVAL,
            POLL_FAST_WINDOW, MAX_CONCURRENT,
-           len(MANAGER.watchlist), MANAGER.auto_watch_enabled))
+           len(MANAGER.watchlist), MANAGER.auto_watch_enabled,
+           "on" if ALLOW_GENERIC_URLS else "off", WEB_MAX_CONNECTIONS))
 
     def handle_signal(signum, frame):
         log("signal %d: stopping recordings and shutting down" % signum)

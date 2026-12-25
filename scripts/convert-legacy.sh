@@ -23,7 +23,7 @@ FFPROBE="${FFPROBE:-/usr/bin/ffprobe}"
 # mp4 の moov が mdat より前にあるか（faststart か）を判定する。
 # 戻り値: 0=faststart / 1=変換が必要（moov後置・無し・mp4でない）
 is_faststart() {
-  python3 - "$1" <<'PY'
+  python3 -I - "$1" <<'PY'
 import struct, sys
 path = sys.argv[1]
 try:
@@ -54,7 +54,7 @@ PY
 
 # ファイルが誰かに開かれているか（録画中ファイルの誤変換防止）
 is_open() {
-  python3 - "$1" <<'PY'
+  python3 -I - "$1" <<'PY'
 import os, sys
 target = os.path.realpath(sys.argv[1])
 for pid in os.listdir("/proc"):

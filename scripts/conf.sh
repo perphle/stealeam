@@ -11,13 +11,15 @@ load_recorder_conf() {
   local conf_path="$1"
   [ -f "$conf_path" ] || return 0
   local assignments
-  assignments="$(python3 - "$conf_path" <<'PY'
+  # -I: isolated mode; PYTHON* env vars, user site and CWD are ignored.
+  assignments="$(python3 -I - "$conf_path" <<'PY'
 import re, shlex, sys
 
 ALLOWLIST = {
     "BASE_DIR", "FORMAT", "RETENTION_DAYS", "MAX_DISK_PCT", "YTDLP",
     "FFMPEG", "FFPROBE", "COOKIES", "RECONNECT_MAX", "RECONNECT_DELAY",
     "STATE_DIR", "FAVORITES_FILE", "LIMIT_RATE", "DEFAULT_PROVIDER",
+    "ALLOW_GENERIC_URLS", "CLEANUP_MAX_DELETE", "CLEANUP_RECENT_MIN",
 }
 KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 try:

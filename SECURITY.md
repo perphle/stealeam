@@ -5,8 +5,13 @@ opening a public issue with exploit details.
 
 Deployment notes that are part of the security model:
 
-- The WebUI is plain HTTP with basic authentication. It binds
-  `127.0.0.1` by default; do not expose it directly to the internet.
+- The WebUI uses basic authentication and binds `127.0.0.1` by
+  default. Binding any other address requires TLS (`WEB_TLS_CERT` +
+  `WEB_TLS_KEY`) or an explicit `WEB_ALLOW_PLAINTEXT=1`; without either
+  the daemon refuses to start. Do not expose it directly to the
+  internet.
+- URLs of sites without a dedicated provider (generic yt-dlp fallback)
+  are refused unless `ALLOW_GENERIC_URLS=1`.
 - User-supplied stream URLs are validated before yt-dlp fetches them
   (https only, public addresses only, no playlists). DNS rebinding
   between validation and yt-dlp's own resolution, and redirects issued
